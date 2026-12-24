@@ -1,6 +1,6 @@
 [package]
 name = "lora-caption-studio"
-version = "0.1.0"
+version = "0.2.0"
 description = "LoRA image caption generation, revision and dataset text editor"
 authors = ["R0smontis"]
 license = "MIT"

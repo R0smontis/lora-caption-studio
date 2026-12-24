@@ -135,7 +135,7 @@ $env:CI = "false"
 npm.cmd run tauri build
 ```
 - 输出程序：`src-tauri\target\release\lora-caption-studio.exe`
-- 输出安装包：`src-tauri\target\release\bundle\nsis\LoRA Caption Studio_0.1.0_x64-setup.exe`
+- 输出安装包：`src-tauri\target\release\bundle\nsis\LoRA Caption Studio_0.2.0_x64-setup.exe`
 
 ### 运行时资源（源码编译说明）
 仓库不跟踪大体积运行库。`npm.cmd run tauri build -- --no-bundle` 生成发布程序。使用 Windows GNU 工具链打便携包时，请同时携带发布目录中的 `WebView2Loader.dll` 与 `resources` 文件夹。Windows 需安装 WebView2 Runtime。
