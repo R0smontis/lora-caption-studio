@@ -69,7 +69,7 @@ fn parse_header(path: &Path) -> Result<ParsedHeader, String> {
         .as_object()
         .cloned()
         .ok_or_else(|| "SafeTensors 头必须是 JSON 对象".to_string())?;
-    validate_tensor_entries(&value)?;
+    validate_tensor_entries(&value, file_len - header_len - 8)?;
     Ok(ParsedHeader {
         value,
         header_len,
@@ -79,7 +79,8 @@ fn parse_header(path: &Path) -> Result<ParsedHeader, String> {
 
 /// 除 `__metadata__` 外，SafeTensors 顶层只能是必需的张量描述。
 /// 这项验证防止非标准文件把训练参数伪装成其他顶层 JSON 字段后逃过清理。
-fn validate_tensor_entries(value: &Map<String, Value>) -> Result<(), String> {
+fn validate_tensor_entries(value: &Map<String, Value>, data_len: u64) -> Result<(), String> {
+    let mut ranges = Vec::with_capacity(value.len());
     for (name, descriptor) in value {
         if name == "__metadata__" {
             continue;
@@ -87,17 +88,36 @@ fn validate_tensor_entries(value: &Map<String, Value>) -> Result<(), String> {
         let descriptor = descriptor
             .as_object()
             .ok_or_else(|| format!("非标准 SafeTensors 顶层字段：{name}"))?;
-        let valid = descriptor.get("dtype").is_some_and(Value::is_string)
-            && descriptor.get("shape").is_some_and(Value::is_array)
-            && descriptor
-                .get("data_offsets")
+        let range = descriptor
+            .get("data_offsets")
+            .and_then(Value::as_array)
+            .filter(|offsets| offsets.len() == 2)
+            .and_then(|o| Some((o[0].as_u64()?, o[1].as_u64()?)));
+        let Some((start, end)) = range else {
+            return Err(format!("非标准 SafeTensors 张量描述：{name}"));
+        };
+        if start > end
+            || end > data_len
+            || !descriptor.get("dtype").is_some_and(Value::is_string)
+            || !descriptor
+                .get("shape")
                 .and_then(Value::as_array)
-                .is_some_and(|offsets| {
-                    offsets.len() == 2 && offsets.iter().all(|offset| offset.as_u64().is_some())
-                });
-        if !valid {
+                .is_some_and(|shape| shape.iter().all(Value::is_u64))
+        {
             return Err(format!("非标准 SafeTensors 张量描述：{name}"));
         }
+        ranges.push((start, end));
+    }
+    ranges.sort_unstable();
+    let mut next = 0;
+    for (start, end) in ranges {
+        if start != next {
+            return Err("SafeTensors 张量数据区不连续".into());
+        }
+        next = end;
+    }
+    if next != data_len {
+        return Err("SafeTensors 数据长度不匹配".into());
     }
     Ok(())
 }
@@ -337,6 +357,17 @@ mod tests {
         let mut actual = Vec::new();
         file.read_to_end(&mut actual).unwrap();
         assert_eq!(actual, payload);
+    }
+
+    #[test]
+    fn rejects_a_truncated_checkpoint_before_sanitizing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("partial.safetensors");
+        fixture(&path);
+        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(file.metadata().unwrap().len() - 1).unwrap();
+        assert!(inspect(&path).error.is_some());
+        assert_eq!(sanitize(&path).status, "error");
     }
 
     #[test]

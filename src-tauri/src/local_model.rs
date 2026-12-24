@@ -215,43 +215,51 @@ pub struct LocalModelStore {
     ep_reported: std::sync::atomic::AtomicBool,
 }
 
-/// 会话构建：优先 CUDA（GPU），初始化或提交失败自动回退 CPU。
+/// 会话构建：优先 CUDA，依次回退到 DirectML 和 CPU。
 /// CUDA EP 依赖随包 CUDA 12 / cuDNN 9 运行库（启动时已注入进程 PATH）。
 fn build_session(
     store: &LocalModelStore,
     model_path: &Path,
 ) -> Result<ort::session::Session, String> {
+    let library = std::env::var_os("ORT_DYLIB_PATH").unwrap_or_else(|| "onnxruntime.dll".into());
+    ort::init_from(library)
+        .map_err(|e| format!("无法加载 ONNX Runtime：{e}"))?
+        .commit();
     let mut base = ort::session::Session::builder()
         .map_err(|e| e.to_string())?
         .with_optimization_level(ort::session::builder::GraphOptimizationLevel::Level1)
         .map_err(|e| e.to_string())?;
     // TF32（TensorFloat-32）在 Ampere+ 上大幅加速 fp32 MatMul/Conv；
     // 打标任务的置信度精度损失可忽略。
-    let gpu = base
-        .clone()
-        .with_execution_providers([ort::ep::CUDA::default().with_tf32(true).build()]);
-    match gpu {
-        Ok(mut builder) => match builder.commit_from_file(model_path) {
-            Ok(session) => {
-                *store.ep_name.lock() = Some("GPU (CUDA)".to_string());
-                Ok(session)
-            }
-            Err(error) => {
-                let cpu = base
-                    .commit_from_file(model_path)
-                    .map_err(|e| e.to_string())?;
-                *store.ep_name.lock() = Some(format!("CPU（CUDA 不可用：{error}）"));
-                Ok(cpu)
-            }
-        },
-        Err(_) => {
-            let cpu = base
-                .commit_from_file(model_path)
-                .map_err(|e| e.to_string())?;
-            *store.ep_name.lock() = Some("CPU（CUDA EP 未启用）".to_string());
-            Ok(cpu)
+    // 显式禁止 EP 注册失败时静默回退，否则 CPU 会话也会被标成 CUDA。
+    let cuda = ort::ep::CUDA::default()
+        .with_tf32(true)
+        .build()
+        .error_on_failure();
+    if let Ok(mut builder) = base.clone().with_execution_providers([cuda]) {
+        if let Ok(session) = builder.commit_from_file(model_path) {
+            *store.ep_name.lock() = Some("GPU (CUDA)".into());
+            return Ok(session);
         }
     }
+    let dml = ort::ep::DirectML::default().build().error_on_failure();
+    if let Some(mut builder) = base
+        .clone()
+        .with_memory_pattern(false)
+        .ok()
+        .and_then(|b| b.with_parallel_execution(false).ok())
+        .and_then(|b| b.with_execution_providers([dml]).ok())
+    {
+        if let Ok(session) = builder.commit_from_file(model_path) {
+            *store.ep_name.lock() = Some("GPU (DirectML)".into());
+            return Ok(session);
+        }
+    }
+    let session = base
+        .commit_from_file(model_path)
+        .map_err(|e| e.to_string())?;
+    *store.ep_name.lock() = Some("CPU（CUDA / DirectML 不可用）".into());
+    Ok(session)
 }
 
 impl LocalModelStore {

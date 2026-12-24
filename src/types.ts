@@ -257,6 +257,7 @@ export interface EditBatchRecord {
 export interface UndoBatchResult {
   batchId: string;
   restored: string[];
+  restoredCaptions?: Record<string, string>;
   skipped: string[];
   conflicts: string[];
   errors: [string, string][];
@@ -362,6 +363,7 @@ export interface DashboardStats {
   refused: number;
   failed: number;
   skipped: number;
+  noResponse: number;
   cancelled: number;
   inputTokens: number;
   outputTokens: number;

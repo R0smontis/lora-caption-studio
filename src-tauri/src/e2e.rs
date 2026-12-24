@@ -1760,6 +1760,41 @@ async fn normal_size_image_is_sent_unchanged() {
 }
 
 #[test]
+fn undo_matches_last_write_and_preserves_external_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Storage::open(dir.path()).unwrap();
+    let first = dir.path().join("a.txt");
+    let first = first.to_str().unwrap();
+    let other = dir.path().join("b.txt");
+    let other = other.to_str().unwrap();
+    for path in [first, other] {
+        std::fs::write(path, "original").unwrap();
+        for (before, after) in [("original", "intermediate"), ("intermediate", "final")] {
+            storage
+                .commit_mutation(
+                    path,
+                    before,
+                    after,
+                    "revision",
+                    Some("example"),
+                    "overwrite",
+                )
+                .unwrap();
+        }
+    }
+    std::fs::write(other, "intermediate").unwrap();
+    let result = crate::undo_batch(&storage, "example".into()).unwrap();
+    assert_eq!(result.restored, [first]);
+    assert_eq!(result.restored_captions[first], "original");
+    assert_eq!(result.conflicts, [other]);
+    assert_eq!(std::fs::read_to_string(first).unwrap(), "original");
+    assert_eq!(std::fs::read_to_string(other).unwrap(), "intermediate");
+    let repeat = crate::undo_batch(&storage, "example".into()).unwrap();
+    assert_eq!(repeat.skipped, [first]);
+    assert!(repeat.restored.is_empty());
+}
+
+#[test]
 fn sample_paths_returns_requested_count_and_rest() {
     let dir = tempfile::tempdir().unwrap();
     for i in 0..20 {
@@ -1801,7 +1836,15 @@ fn apply_sample_moves_unkept_images_to_refusal_folder() {
                 .into_owned()
         })
         .collect();
-    let (moved, skipped) = file_ops::apply_sample_refusal(dir.path(), &kept).unwrap();
+    let refused: Vec<_> = (2..6)
+        .map(|i| {
+            dir.path()
+                .join(format!("img{i}.png"))
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    let (moved, skipped) = file_ops::apply_sample_refusal(dir.path(), &kept, &refused).unwrap();
     assert_eq!(moved.len(), 4, "其余 4 张应移入 .refusal");
     assert!(skipped.is_empty());
     // 保留的两张仍在原处
@@ -1817,13 +1860,14 @@ fn apply_sample_moves_unkept_images_to_refusal_folder() {
         assert!(!dir.path().join(format!("img{i}.png")).exists());
     }
     // 同名冲突：再次放入同名文件后应用空保留清单——空清单视为全保留（防误移）
-    let (moved2, _) = file_ops::apply_sample_refusal(dir.path(), &[]).unwrap();
+    let (moved2, _) = file_ops::apply_sample_refusal(dir.path(), &[], &refused).unwrap();
     assert!(moved2.is_empty(), "空保留清单不应移动任何文件");
     // 冲突：.refusal 已有同名时跳过
     std::fs::write(dir.path().join("img5.png"), "x").unwrap();
-    let (moved3, skipped3) = file_ops::apply_sample_refusal(dir.path(), &[]).unwrap();
+    let (moved3, skipped3) =
+        file_ops::apply_sample_refusal(dir.path(), &kept, &refused[3..]).unwrap();
     assert!(moved3.is_empty());
-    let _ = skipped3;
+    assert_eq!(skipped3, refused[3..]);
 }
 
 #[tokio::test]

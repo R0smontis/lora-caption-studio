@@ -38,7 +38,6 @@ export function buildTagFrequencies(jobs: ImageJob[]): TagFrequency[] {
 
 export function TagFrequencyPanel({ jobs }: { jobs: ImageJob[] }) {
   const [query, setQuery] = useState("");
-  const [expanded, setExpanded] = useState(true);
   const frequencies = useMemo(() => buildTagFrequencies(jobs), [jobs]);
   const visible = useMemo(() => {
     const needle = query.trim().toLocaleLowerCase();
@@ -49,13 +48,11 @@ export function TagFrequencyPanel({ jobs }: { jobs: ImageJob[] }) {
   const maxCount = visible[0]?.imageCount || 1;
 
   return (
-    <section className={`tag-frequency-card ${expanded ? "expanded" : "collapsed"}`}>
+    <section className="tag-frequency-card">
       <header>
-        <div className="tag-frequency-title"><BarChart3 size={17} /><div><b>Tag 出现频率</b><small>按包含该 Tag 的图片数统计</small></div></div>
+        <div className="tag-frequency-title"><BarChart3 size={17} /><div><b>Tag 出现频率</b></div></div>
         <div className="tag-frequency-summary"><span><b>{frequencies.length}</b> 个 Tag</span><span><b>{taggedImages}</b> 张有标签</span><span><b>{assignments}</b> 次出现</span></div>
-        <button className="button ghost small" onClick={() => setExpanded((value) => !value)}>{expanded ? "收起统计" : "展开统计"}</button>
       </header>
-      {expanded && <>
         <div className="tag-frequency-tools"><Search size={14} /><input aria-label="搜索 Tag 统计" placeholder="筛选 Tag…" value={query} onChange={(event) => setQuery(event.target.value)} /><span>{visible.length} 项</span></div>
         <div className="tag-frequency-chart">
           {visible.length ? visible.map((item) => <div className="tag-frequency-row" key={item.tag} title={`${item.tag}：${item.imageCount}/${jobs.length} 张，出现 ${item.occurrenceCount} 次`}>
@@ -64,7 +61,6 @@ export function TagFrequencyPanel({ jobs }: { jobs: ImageJob[] }) {
             <b>{item.imageCount}</b><small>{item.percentage.toFixed(item.percentage >= 10 ? 0 : 1)}%</small>
           </div>) : <div className="tag-frequency-empty"><Tags size={22} /><span>{jobs.length ? "没有匹配的 Tag" : "导入图片后显示 Tag 统计"}</span></div>}
         </div>
-      </>}
     </section>
   );
 }

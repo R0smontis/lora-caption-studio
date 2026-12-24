@@ -6,6 +6,7 @@ export interface AnimaTrainingInput {
   kind: AnimaLoraKind;
   batchSize: number;
   strength: AnimaTrainingStrength;
+  accumulation?: number;
 }
 
 export interface AnimaTrainingPlan {
@@ -67,6 +68,7 @@ function preferredEpochs(kind: AnimaLoraKind) {
 export function designAnimaTraining(input: AnimaTrainingInput): AnimaTrainingPlan {
   const imageCount = Math.min(100_000, Math.max(1, Math.floor(input.imageCount)));
   const batchSize = Math.min(64, Math.max(1, Math.floor(input.batchSize)));
+  const accumulation = Math.min(128, Math.max(1, Math.floor(input.accumulation || 1)));
   const factor = input.strength === "conservative" ? 0.8 : input.strength === "strong" ? 1.15 : 1;
   const targetSteps = Math.min(2200, Math.max(400, Math.round(balancedTargetSteps(input.kind, imageCount) * factor / 25) * 25));
   const preferred = preferredEpochs(input.kind);
@@ -74,7 +76,7 @@ export function designAnimaTraining(input: AnimaTrainingInput): AnimaTrainingPla
   let best = { epochs: preferred, repeats: 1, stepsPerEpoch: Math.ceil(imageCount / batchSize), totalSteps: 0, score: Number.POSITIVE_INFINITY };
 
   for (let repeats = 1; repeats <= 20; repeats += 1) {
-    const stepsPerEpoch = Math.max(1, Math.ceil((imageCount * repeats) / batchSize));
+    const stepsPerEpoch = Math.max(1, Math.ceil((imageCount * repeats) / (batchSize * accumulation)));
     for (let epochs = 4; epochs <= 30; epochs += 1) {
       const totalSteps = stepsPerEpoch * epochs;
       const deviation = Math.abs(totalSteps - targetSteps) / targetSteps;
@@ -96,7 +98,7 @@ export function designAnimaTraining(input: AnimaTrainingInput): AnimaTrainingPla
   if (batchSize > 4) warnings.push("Batch Size 大于 4 的收益通常递减，并可能需要同步校准学习率。");
   if (best.totalSteps > 2000) warnings.push("计划超过 2000 steps：请逐 epoch 查看样图，出现构图复制或提示词响应下降时提前停止。");
 
-  const toml = `# Anima LoRA 参数设计器\n# 类型：${KIND_LABELS[input.kind]}；图片：${imageCount}\nmax_train_epochs = ${best.epochs}\nsave_every_n_epochs = 1\n\n[[datasets]]\nbatch_size = ${batchSize}\n\n  [[datasets.subsets]]\n  num_repeats = ${best.repeats}\n  recursive = true`;
+  const toml = `# Anima LoRA 参数设计器\n# 类型：${KIND_LABELS[input.kind]}；图片：${imageCount}\ngradient_accumulation_steps = ${accumulation}\nmax_train_epochs = ${best.epochs}\nsave_every_n_epochs = 1\n\n[[datasets]]\nbatch_size = ${batchSize}\n\n  [[datasets.subsets]]\n  num_repeats = ${best.repeats}\n  recursive = true`;
 
   return {
     imageCount,
@@ -114,3 +116,49 @@ export function designAnimaTraining(input: AnimaTrainingInput): AnimaTrainingPla
   };
 }
 
+
+export interface AnimaPaths {
+  outputDir: string;
+  dit: string;
+  qwen3: string;
+  vae: string;
+}
+
+export type AnimaDefaults = { [K in keyof AnimaPaths]: K extends "outputDir" ? string : string | null };
+
+export interface AnimaRequest extends AnimaPaths {
+  trainerDir: string;
+  outputName: string;
+  imagePaths: string[];
+  preset: "default" | "low_vram";
+  resolution: number;
+  rank: number;
+  alpha: number;
+  learningRate: number;
+  batchSize: number;
+  accumulation: number;
+  epochs: number;
+  repeats: number;
+  saveEvery: number;
+}
+
+export interface AnimaRun {
+  id: string;
+  phase: "preparing" | "preprocessing" | "training" | "stopping" | "stopped" | "completed" | "failed";
+  name: string;
+  directory: string | null;
+  checkpoint: string | null;
+  losses: number[];
+  images: number;
+  prepared: number;
+  totalSteps: number;
+  step: number;
+  loss: number | null;
+  vram: number | null;
+  logs: string[];
+  error: string | null;
+}
+
+export function trainingActive(run?: AnimaRun | null) {
+  return !!run && ["preparing", "preprocessing", "training", "stopping"].includes(run.phase);
+}

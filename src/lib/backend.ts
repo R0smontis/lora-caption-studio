@@ -1,3 +1,4 @@
+import type { AnimaRun, AnimaRequest, AnimaDefaults } from "./animaTraining";
 import { invoke } from "@tauri-apps/api/core";
 import type {
   ApiConnection, BatchRequest, CaptionEditBatch, CaptionEditRule, CaptionVersion,
@@ -20,11 +21,15 @@ export const backend = {
   inspectLoraMetadata: (paths: string[]) => invoke<LoraMetadataReport[]>("inspect_lora_metadata", { paths }),
   sanitizeLoraMetadata: (paths: string[]) => invoke<LoraSanitizeResult[]>("sanitize_lora_metadata", { paths }),
   loadThumbnails: (paths: string[]) => invoke<Record<string, string>>("load_thumbnails", { paths }),
-  selectFolderPath: (recursive: boolean) => invoke<string | null>("select_folder_path", { recursive }),
-  scanFolderPaths: (folder: string, recursive: boolean) => invoke<string[]>("scan_folder_paths", { folder, recursive }),
+  selectFolderPath: () => invoke<string | null>("select_folder_path"),
+  selectAnimaWeights: () => invoke<string | null>("select_anima_weights"),
+  inspectAnimaTrainer: (trainerDir: string) => invoke<AnimaDefaults>("inspect_anima_trainer", { trainerDir }),
+  startAnimaTraining: (request: AnimaRequest) => invoke<AnimaRun>("start_anima_training", { request }),
+  animaTrainingStatus: () => invoke<AnimaRun | null>("anima_training_status"),
+  stopAnimaTraining: (id: string) => invoke<void>("stop_anima_training", { id }),
   scanFolderJobs: (folder: string, recursive: boolean) => invoke<ImageJob[]>("scan_folder_jobs", { folder, recursive }),
-  sampleImages: (folder: string, count: number, recursive: boolean) => invoke<ImageJob[]>("sample_images", { folder, count, recursive }),
-  applySample: (folder: string, keptPaths: string[]) => invoke<[string[], string[]]>("apply_sample", { folder, keptPaths }),
+  sampleImages: (folder: string, count: number, recursive: boolean) => invoke<[ImageJob[], ImageJob[]]>("sample_images", { folder, count, recursive }),
+  applySample: (folder: string, keptPaths: string[], refusedPaths: string[]) => invoke<[string[], string[]]>("apply_sample", { folder, keptPaths, refusedPaths }),
   moveAiSampleImage: (folder: string, path: string, keep: boolean) => invoke<[string, string]>("move_ai_sample_image", { folder, path, keep }),
   returnAiSampleImage: (folder: string, path: string) => invoke<[string, string]>("return_ai_sample_image", { folder, path }),
   resetAiSample: (folder: string) => invoke<[string[], string[]]>("reset_ai_sample", { folder }),

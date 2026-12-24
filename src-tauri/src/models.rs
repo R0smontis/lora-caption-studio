@@ -318,6 +318,8 @@ pub struct EditApplyResult {
 pub struct UndoBatchResult {
     pub batch_id: String,
     pub restored: Vec<String>,
+    #[serde(default)]
+    pub restored_captions: HashMap<String, String>,
     pub skipped: Vec<String>,
     pub conflicts: Vec<String>,
     pub errors: Vec<(String, String)>,

@@ -184,7 +184,7 @@ export function ConnectionsView({ connections, onSave, onDelete, onLog }: Props)
   return (
     <section className="page-card connections-page">
       <div className="page-card-header">
-        <div><h2>API 连接库</h2><p>连接、模型与加密 Key 池集中管理；Base URL 会自动尝试常见格式并补全</p></div>
+        <div><h2>API 连接库</h2></div>
       </div>
       <div className="connection-layout">
         <aside className="connection-list">

@@ -15,6 +15,7 @@ export default defineConfig({
     watch: { ignored: ["**/src-tauri/**"] }
   },
   test: {
+    include: ["src/**/*.{test,spec}.{ts,tsx}"],
     environment: "jsdom",
     setupFiles: ["./src/test/setup.ts"]
   }

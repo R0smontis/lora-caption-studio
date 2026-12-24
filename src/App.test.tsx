@@ -1,14 +1,15 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { listen } from "@tauri-apps/api/event";
 import userEvent from "@testing-library/user-event";
 import App, { applyApiRetryTarget, dedupeRestoreTargets, HistoryView, mergeTaskJobUpdate, searchJobs, shouldHandleMainTaskEvent, sortJobs, StatsView, revisionCandidates } from "./App";
 import { backend } from "./lib/backend";
 import { createRevisionPreset, createTagPreset } from "./lib/defaults";
-import type { ApiConnection, ApiSelectionSnapshot, CaptionVersion, EditBatchRecord, ImageJob, StatsBreakdown } from "./types";
+import type { ApiConnection, ApiSelectionSnapshot, CaptionVersion, EditBatchRecord, ImageJob, StatsBreakdown, TaskEvent } from "./types";
 
 vi.mock("react-virtuoso", () => ({
   Virtuoso: ({ data, itemContent }: { data: unknown[]; itemContent: (index: number, item: unknown) => React.ReactNode }) =>
-    <div data-testid="virtuoso">{data.map((item, index) => itemContent(index, item))}</div>,
+    <div data-testid="virtuoso">{data.map((item, index) => <div key={index}>{itemContent(index, item)}</div>)}</div>,
 }));
 
 vi.mock("@tauri-apps/api/event", () => ({
@@ -18,6 +19,8 @@ vi.mock("@tauri-apps/api/event", () => ({
 vi.mock("./lib/backend", () => ({
   backend: {
     bootstrap: vi.fn(),
+    selectImages: vi.fn(),
+    startBatch: vi.fn(),
     queryStats: vi.fn(),
     listVersions: vi.fn(),
     listEditBatches: vi.fn(),
@@ -200,21 +203,25 @@ describe("HistoryView", () => {
   });
 
   it("loads the global history from sqlite and restores a single version", async () => {
-    render(<HistoryView onOpen={vi.fn()} onLog={vi.fn()} />);
+    const restored = vi.fn();
+    render(<HistoryView onRestored={restored} onLog={vi.fn()} />);
     await waitFor(() => expect(screen.getByText("D:\\img\\a.txt")).toBeInTheDocument());
     const restoreButtons = screen.getAllByRole("button", { name: /恢复此版本/ });
     fireEvent.click(restoreButtons[0]);
     await waitFor(() => expect(backend.restoreVersion).toHaveBeenCalledWith(1));
+    expect(restored).toHaveBeenCalledWith({ [versions[0].captionPath]: "1girl" });
   });
 
   it("undoes an entire batch and reports conflicts", async () => {
-    vi.mocked(backend.undoBatch).mockResolvedValue({ batchId: "batch-x", restored: ["D:\\img\\a.txt"], skipped: [], conflicts: ["D:\\img\\b.txt"], errors: [] });
-    render(<HistoryView onOpen={vi.fn()} onLog={vi.fn()} />);
+    vi.mocked(backend.undoBatch).mockResolvedValue({ batchId: "batch-x", restored: ["D:\\img\\a.txt"], skipped: [], conflicts: ["D:\\img\\b.txt"], errors: [], restoredCaptions: { [versions[0].captionPath]: "1girl" } });
+    const restored = vi.fn();
+    render(<HistoryView onRestored={restored} onLog={vi.fn()} />);
     await waitFor(() => expect(screen.getByRole("button", { name: /撤销整批/ })).toBeInTheDocument());
     fireEvent.click(screen.getByRole("button", { name: /撤销整批/ }));
     await waitFor(() => expect(backend.undoBatch).toHaveBeenCalledWith("batch-x"));
     await waitFor(() => expect(screen.getByText(/恢复 1 个/)).toBeInTheDocument());
     expect(screen.getByText(/冲突保留 1 个/)).toBeInTheDocument();
+    expect(restored).toHaveBeenCalledWith({ [versions[0].captionPath]: "1girl" });
   });
 });
 
@@ -299,9 +306,49 @@ describe("选择全部与失败分类", () => {
     expect(after.find((j) => j.id === "b")?.selected).toBe(true);
   });
 
-  it("失败分类徽标文案映射完整", () => {
-    // ERROR_KIND_LABELS 通过组件渲染——此处验证 App 导出常量存在（tsc 保证类型）。
-    expect(true).toBe(true);
+});
+
+describe("任务状态与筛选", () => {
+  const job: ImageJob = {
+    id: "row", fileName: "city.jpg", imagePath: "city.jpg", captionPath: "city.txt",
+    status: "failed", error: "限流错误", errorKind: "rate_limit", selected: false, caption: "",
+  };
+  beforeEach(() => {
+    vi.mocked(backend.selectImages).mockResolvedValue([job]);
+    vi.mocked(backend.loadThumbnails).mockResolvedValue({});
+  });
+
+  it("启动失败会恢复原错误与可重试状态", async () => {
+    vi.mocked(backend.startBatch).mockRejectedValueOnce("连接失效");
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "选择单张" }));
+    await screen.findByLabelText("选择 city.jpg");
+    fireEvent.click(screen.getByRole("button", { name: "开始打标" }));
+    await screen.findByText("启动失败：连接失效");
+    expect(screen.getByRole("button", { name: "错误 1" })).toBeEnabled();
+    expect(screen.getByText("限流")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "开始打标" })).toBeEnabled();
+  });
+
+  it("同步完成的批次不会卡在运行中，无响应可单独筛选", async () => {
+    vi.mocked(backend.startBatch).mockImplementationOnce(async () => {
+      const listener = vi.mocked(listen).mock.calls.find(([key]) => key === "task-event")?.[1] as
+        ((event: { payload: TaskEvent }) => void);
+      listener({ payload: { type: "progress", scope: "caption", batchId: "instant", job: {
+        ...job, id: "backend-id", status: "no_response", error: "无有效结果", errorKind: "empty_reply",
+      } } });
+      listener({ payload: { type: "completed", scope: "caption", batchId: "instant", message: "批次处理完成" } });
+      return "instant";
+    });
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "选择单张" }));
+    await screen.findByLabelText("选择 city.jpg");
+    fireEvent.click(screen.getByRole("button", { name: "开始打标" }));
+    await screen.findByText("批次处理完成");
+    fireEvent.click(screen.getByRole("button", { name: "无响应 1" }));
+    expect(screen.getByText("空响应")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "开始打标" })).toBeEnabled();
+    expect(mergeTaskJobUpdate(job, { ...job, id: "other" }).id).toBe(job.id);
   });
 });
 

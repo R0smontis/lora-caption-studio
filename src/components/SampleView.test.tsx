@@ -12,7 +12,6 @@ vi.mock("../lib/backend", () => ({
   backend: {
     selectFolderPath: vi.fn(),
     sampleImages: vi.fn(),
-    scanFolderPaths: vi.fn(),
     scanFolderJobs: vi.fn(),
     loadThumbnails: vi.fn(),
     getImagePreview: vi.fn(),
@@ -54,8 +53,7 @@ describe("SampleView thumbnails", () => {
     vi.clearAllMocks();
     localStorage.clear();
     vi.mocked(backend.selectFolderPath).mockResolvedValue("D:\\dataset");
-    vi.mocked(backend.sampleImages).mockResolvedValue([keptJob]);
-    vi.mocked(backend.scanFolderPaths).mockResolvedValue([keptPath, refusedPath]);
+    vi.mocked(backend.sampleImages).mockResolvedValue([[keptJob], [refusedJob]]);
     vi.mocked(backend.loadThumbnails).mockResolvedValue({
       [keptPath]: "data:image/jpeg;base64,KEEP",
       [refusedPath]: "data:image/jpeg;base64,REFUSED",
@@ -89,6 +87,18 @@ describe("SampleView thumbnails", () => {
     expect(backend.loadThumbnails).toHaveBeenCalledWith([keptPath, refusedPath]);
     expect(screen.getByText("keep.png")).toBeInTheDocument();
     expect(screen.getByText("refused.jpg")).toBeInTheDocument();
+  });
+
+  it("archives exactly the previewed exclusion list and forwards the kept caption", async () => {
+    const start = vi.fn();
+    render(<SampleView connections={[]} onManageConnections={vi.fn()} onStart={start} onLog={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "选择文件夹" }));
+    await waitFor(() => expect(screen.getAllByRole("button", { name: "随机抽选" })[1]).toBeEnabled());
+    fireEvent.click(screen.getAllByRole("button", { name: "随机抽选" })[1]);
+    fireEvent.click(await screen.findByRole("button", { name: "确认并加入打标" }));
+    expect(backend.applySample).toHaveBeenCalledWith("D:\\dataset", [keptPath], [refusedPath]);
+    await waitFor(() => expect(start).toHaveBeenCalledWith([expect.objectContaining({ caption: "1girl, solo" })]));
+    expect(backend.scanFolderJobs).not.toHaveBeenCalled();
   });
 
   it("opens a large preview when a sample thumbnail is clicked", async () => {
@@ -190,7 +200,7 @@ describe("SampleView thumbnails", () => {
     expect(screen.getByText("待分析（1）")).toBeInTheDocument();
     expect(screen.getByText("请求超时")).toBeInTheDocument();
     expect(screen.getByText("AI 丢弃 → .ai-rejected（1）")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "确认并开始打标" }));
+    fireEvent.click(screen.getByRole("button", { name: "确认并加入打标" }));
     await waitFor(() => expect(onStart).toHaveBeenCalled());
     expect(backend.applySample).not.toHaveBeenCalled();
     expect(onStart).toHaveBeenCalledWith(expect.arrayContaining([

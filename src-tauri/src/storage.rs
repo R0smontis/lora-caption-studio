@@ -1381,19 +1381,24 @@ fn migrate(connection: &Connection) -> Result<(), String> {
 
 /// Redacts bearer tokens, API keys, authorization headers and sensitive URL
 /// query parameters before anything touches the log files.
-fn redact(value: &str) -> String {
-    let bearer = regex::Regex::new(r"(?i)(bearer\s+)[A-Za-z0-9._~+\-/=]{8,}").unwrap();
-    let keys = regex::Regex::new(
-        r"(?i)((?:api[_-]?key|x-api-key|authorization|x-goog-api-key|token|key)[\s:=]+)[^\s,;]+",
-    )
-    .unwrap();
-    let query = regex::Regex::new(
-        r"(?i)([?&](?:key|api_key|apikey|x-api-key|token|access_token|signature)=)[^&\s]+",
-    )
-    .unwrap();
-    let once = bearer.replace_all(value, "$1••••");
-    let twice = keys.replace_all(&once, "$1••••");
-    query.replace_all(&twice, "$1••••").into_owned()
+pub(crate) fn redact(value: &str) -> String {
+    use std::sync::LazyLock;
+    static BEARER: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"(?i)(bearer\s+)[A-Za-z0-9._~+\-/=]{8,}").unwrap());
+    static KEYS: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)((?:api[_-]?key|x-api-key|authorization|x-goog-api-key|token|key)[\s:=]+)[^\s,;]+",
+        ).unwrap()
+    });
+    static QUERY: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)([?&](?:key|api_key|apikey|x-api-key|token|access_token|signature)=)[^&\s]+",
+        )
+        .unwrap()
+    });
+    let once = BEARER.replace_all(value, "$1••••");
+    let twice = KEYS.replace_all(&once, "$1••••");
+    QUERY.replace_all(&twice, "$1••••").into_owned()
 }
 
 pub fn atomic_write_bytes(path: &Path, data: &[u8]) -> Result<(), String> {

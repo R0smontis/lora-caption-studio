@@ -270,6 +270,8 @@ export function SampleView({ onStart, onLog, connections, onManageConnections, o
   }, [connections, connectionId]);
 
   useEffect(() => {
+    if (import.meta.env.DEV && !import.meta.env.TEST && !("__TAURI_INTERNALS__" in window)) return;
+    let disposed = false;
     let dispose: (() => void) | undefined;
     listen<TaskEvent>("task-event", ({ payload }) => {
       if (payload.scope && payload.scope !== "ai_sample") return;
@@ -302,8 +304,8 @@ export function SampleView({ onStart, onLog, connections, onManageConnections, o
       if (payload.type === "completed") {
         completeAiRoundRef.current(payload.message);
       }
-    }).then((unlisten) => { dispose = unlisten; });
-    return () => dispose?.();
+    }).then((unlisten) => { if (disposed) unlisten(); else dispose = unlisten; });
+    return () => { disposed = true; dispose?.(); };
   }, []);
 
   const filteredKept = useMemo(() => {
@@ -336,9 +338,11 @@ export function SampleView({ onStart, onLog, connections, onManageConnections, o
 
   async function pickFolder() {
     try {
-      const selected = await backend.selectFolderPath(recursive);
+      const selected = await backend.selectFolderPath();
       if (!selected) return;
+      setBusy(true);
       setFolder(selected);
+      setUncertain([]);
       aiLoopRef.current = undefined;
       roundResultsRef.current = new Map();
       setAiPaused(false);
@@ -363,7 +367,7 @@ export function SampleView({ onStart, onLog, connections, onManageConnections, o
       onLog("info", "system", `已选择文件夹：${selected}`);
     } catch (reason) {
       onLog("error", "system", `选择文件夹失败：${String(reason)}`);
-    }
+    } finally { setBusy(false); }
   }
 
   async function sample() {
@@ -372,13 +376,13 @@ export function SampleView({ onStart, onLog, connections, onManageConnections, o
     setBusy(true);
     setMoveResult(undefined);
     try {
-      const jobs = await backend.sampleImages(folder, count, recursive);
+      const [jobs, excluded] = await backend.sampleImages(folder, count, recursive);
+      const snapshot = [...jobs, ...excluded];
+      const all = snapshot.map(job => job.imagePath);
+      originalCaptions.current = Object.fromEntries(snapshot.map(job => [job.imagePath, job.caption]));
       setKept(jobs);
       setUncertain([]);
-      // 其余图片路径：通过后端再次扫描（不移动，仅预览）
-      const all = await backend.scanFolderPaths(folder, recursive);
-      const keptSet = new Set(jobs.map((j) => j.imagePath.toLocaleLowerCase()));
-      setRefused(all.filter((p) => !keptSet.has(p.toLocaleLowerCase())));
+      setRefused(excluded.map(job => job.imagePath));
       setThumbnails({});
       const run = ++thumbnailRun.current;
       void loadSampleThumbnails(all, run);
@@ -945,22 +949,24 @@ export function SampleView({ onStart, onLog, connections, onManageConnections, o
     try {
       const retained = [...kept, ...uncertain];
       if (sampleMode === "random") {
-        const [moved, skipped] = await backend.applySample(folder, retained.map((j) => j.imagePath));
+        const [moved, skipped] = await backend.applySample(folder, retained.map((j) => j.imagePath), refused);
         setMoveResult({ moved, skipped });
-        onLog("success", "system", `已移入 .refusal ${moved.length} 张${skipped.length ? `，跳过冲突 ${skipped.length} 张` : ""}`);
+        setRefused(skipped);
+        onLog("success", "system", `已移入 .refusal ${moved.length} 张${skipped.length ? `，跳过 ${skipped.length} 张` : ""}`);
       } else {
         onLog("success", "ai_sample", `AI 结果已归档：保留项位于 .ai-selected，筛除项位于 .ai-rejected`);
       }
       if (retained.length) {
         onStart(retained.map((job) => ({
           ...job,
+          thumbnail: job.thumbnail ?? thumbnails[job.imagePath],
           status: job.caption.trim() ? "succeeded" as const : "pending" as const,
           error: undefined,
           errorKind: undefined,
           refusal: undefined,
           selected: false,
         })));
-        onLog("info", "system", `已加入 ${retained.length} 张抽选图片到打标列表（AI 保留 ${kept.length}，未确定 ${uncertain.length}）`);
+        onLog("info", "system", "已将 " + retained.length + " 张图片送入打标列表");
       }
     } catch (reason) {
       onLog("error", "system", `应用抽选失败：${String(reason)}`);
@@ -969,9 +975,19 @@ export function SampleView({ onStart, onLog, connections, onManageConnections, o
     }
   }
 
+  function switchSampleMode(next: "random" | "ai") {
+    if (next === sampleMode) return;
+    if (aiPaused && !window.confirm("切换抽选方式会清空当前进度，已归档的文件将保留。确认切换？")) return;
+    reset();
+    setSampleMode(next);
+  }
+
   function reset() {
     localStorage.removeItem(AI_SAMPLE_MEMORY_KEY);
     setFolder("");
+    setSelectedKept(new Set());
+    setSelectedUncertain(new Set());
+    setSelectedRefused(new Set());
     setKept([]);
     setUncertain([]);
     setRefused([]);
@@ -988,8 +1004,7 @@ export function SampleView({ onStart, onLog, connections, onManageConnections, o
 
   return (
     <section className="page-card sample-page-card">
-      <div className="page-card-header"><Shuffle /><div><h2>图片抽选</h2><p>{sampleMode === "random" ? "随机保留指定数量，其余图片移入 .refusal" : "逐图提交给视觉模型，依据你的要求智能保留或筛除"}</p></div></div>
-      <div className="segmented large sample-mode-switch"><button className={sampleMode === "random" ? "active" : ""} disabled={busy} onClick={() => setSampleMode("random")}><Shuffle size={15} />随机抽选</button><button className={sampleMode === "ai" ? "active" : ""} disabled={busy} onClick={() => setSampleMode("ai")}><WandSparkles size={15} />AI 抽样</button></div>
+      <div className="segmented large sample-mode-switch"><button className={sampleMode === "random" ? "active" : ""} disabled={busy} onClick={() => switchSampleMode("random")}><Shuffle size={15} />随机抽选</button><button className={sampleMode === "ai" ? "active" : ""} disabled={busy} onClick={() => switchSampleMode("ai")}><WandSparkles size={15} />AI 抽样</button></div>
       <div className="sample-controls">
         <button className="button ghost" disabled={busy} onClick={() => void pickFolder()}><FolderOpen size={16} />{folder ? "重新选择文件夹" : "选择文件夹"}</button>
         {folder && <span className="sample-folder">{folder}</span>}
@@ -1011,7 +1026,7 @@ export function SampleView({ onStart, onLog, connections, onManageConnections, o
         <div className="ai-loop-settings"><label>目标保留数量<input aria-label="AI 抽样目标保留数量" type="number" min={1} max={99999} disabled={busy} value={targetCount} onChange={(event) => setTargetCount(Math.max(1, Math.floor(Number(event.target.value))))} /></label><label>最多轮数<input aria-label="AI 抽样最多轮数" type="number" min={1} max={10} disabled={busy} value={maxRounds} onChange={(event) => setMaxRounds(Math.min(10, Math.max(1, Math.floor(Number(event.target.value)))))} /></label></div>
         <div className="ai-sample-concurrency"><label>每 Key 并发<input aria-label="AI 抽样每 Key 并发" type="number" min={1} max={8} disabled={busy} value={perKeyConcurrency} onChange={(event) => setPerKeyConcurrency(Math.min(8, Math.max(1, Number(event.target.value))))} /></label></div>
         <div className="ai-thinking-settings"><label>思考额度<select aria-label="AI 抽样思考额度" disabled={busy} value={thinkingMode} onChange={(event) => setThinkingMode(event.target.value as ThinkingMode)}><option value="default">跟随连接默认</option><option value="off">关闭/最小</option><option value="minimal">极低</option><option value="low">低</option><option value="medium">中</option><option value="high">高</option><option value="xhigh">极高</option><option value="custom">自定义 Token</option></select></label>{thinkingMode === "custom" && <label>Token<input aria-label="AI 抽样自定义思考 Token" type="number" min={0} max={131072} disabled={busy} value={thinkingBudget} onChange={(event) => setThinkingBudget(Math.min(131072, Math.max(0, Math.floor(Number(event.target.value)))))} /></label>}<small>自动适配：{detectThinkingFamily(connections.find((item) => item.id === connectionId), modelId)}</small></div>
-        <div className="ai-sample-run"><div className="ai-run-buttons">{batchId ? <><button className="button" onClick={() => void pauseAiSample()}><Pause size={15} />暂停</button><button className="button stop" onClick={() => void stopAiSample()}><Square size={15} />结束</button><button className="button ghost" onClick={() => void resetAiSample()}><RotateCcw size={15} />重置</button></> : aiPaused ? <><button className="button primary" onClick={() => void continueAiSample()}><Play size={15} />继续未分析图片</button><button className="button ghost" onClick={() => void resetAiSample()}><RotateCcw size={15} />重置</button></> : <><button className="button primary" disabled={busy || !folder || !requirement.trim() || !connectionId || !modelId.trim() || targetCount < 1 || (uncertain.length === 0 && (kept.length > 0 || refused.length > 0))} onClick={() => void aiSample()}><WandSparkles size={16} />开始筛查待分析区{uncertain.length ? `（${uncertain.length}）` : ""}</button>{folder && (kept.length > 0 || uncertain.length > 0 || refused.length > 0) && <button className="button ghost" disabled={busy} onClick={() => void resetAiSample()}><RotateCcw size={15} />重置结果</button>}</>}</div><small>{aiPaused && aiLoopRef.current ? `已暂停 · 继续时仅处理 ${aiLoopRef.current.resumeCandidates.length} 张未分析图片` : busy && aiLoopRef.current ? `第 ${currentRound}/${maxRounds} 轮 · 本轮 ${roundResultsRef.current.size}/${aiLoopRef.current.candidates.length} · 目标 ${aiLoopRef.current.targetCount} 张` : uncertain.length ? `下一次仅提交待分析区 ${uncertain.length} 张图片` : "明确判断后立即归档；通过/丢弃图片可退回待分析区"}</small></div>
+        <div className="ai-sample-run"><div className="ai-run-buttons">{batchId ? <><button className="button" onClick={() => void pauseAiSample()}><Pause size={15} />暂停</button><button className="button stop" onClick={() => void stopAiSample()}><Square size={15} />结束</button><button className="button ghost" onClick={() => void resetAiSample()}><RotateCcw size={15} />重置</button></> : aiPaused ? <><button className="button primary" onClick={() => void continueAiSample()}><Play size={15} />继续未分析图片</button><button className="button ghost" onClick={() => void resetAiSample()}><RotateCcw size={15} />重置</button></> : <><button className="button primary" disabled={busy || !folder || !requirement.trim() || !connectionId || !modelId.trim() || targetCount < 1 || (uncertain.length === 0 && (kept.length > 0 || refused.length > 0))} onClick={() => void aiSample()}><WandSparkles size={16} />开始筛查待分析区{uncertain.length ? `（${uncertain.length}）` : ""}</button>{folder && (kept.length > 0 || uncertain.length > 0 || refused.length > 0) && <button className="button ghost" disabled={busy} onClick={() => void resetAiSample()}><RotateCcw size={15} />重置结果</button>}</>}</div><small>{aiPaused && aiLoopRef.current ? `已暂停 · 继续时仅处理 ${aiLoopRef.current.resumeCandidates.length} 张未分析图片` : busy && aiLoopRef.current ? `第 ${currentRound}/${maxRounds} 轮 · 本轮 ${roundResultsRef.current.size}/${aiLoopRef.current.candidates.length} · 目标 ${aiLoopRef.current.targetCount} 张` : uncertain.length ? `下一次仅提交待分析区 ${uncertain.length} 张图片` : "等待分析"}</small></div>
       </div>}
 
       {(kept.length > 0 || uncertain.length > 0 || refused.length > 0) && (
@@ -1078,9 +1093,9 @@ export function SampleView({ onStart, onLog, connections, onManageConnections, o
 
           <div className="sample-actions">
             <span className="muted">{sampleMode === "ai" ? <>判断后已即时归档：{kept.length} 张位于 .ai-selected，{refused.length} 张位于 .ai-rejected；{uncertain.length} 张待分析仍在原处</> : <>确认后：{kept.length} 张进入打标列表，{refused.length} 张移入 {folder}\\.refusal\\</>}</span>
-            <button className="button primary" disabled={busy || kept.length + uncertain.length === 0} onClick={() => void confirm()}><WandSparkles size={16} />确认并开始打标</button>
+            <button className="button primary" disabled={busy || kept.length + uncertain.length === 0} onClick={() => void confirm()}><WandSparkles size={16} />确认并加入打标</button>
           </div>
-          {moveResult && <div className="undo-summary"><b>已应用</b><span>移入 .refusal {moveResult.moved.length} 张</span>{moveResult.skipped.length > 0 && <span className="conflict">同名冲突跳过 {moveResult.skipped.length} 张</span>}<span><Trash2 size={13} /> 打标完成前请勿删除 .refusal 中的图片</span></div>}
+          {moveResult && <div className="undo-summary"><b>已应用</b><span>移入 .refusal {moveResult.moved.length} 张</span>{moveResult.skipped.length > 0 && <span className="conflict">已跳过 {moveResult.skipped.length} 张</span>}</div>}
         </div>
       )}
       <ImageLightbox path={previewImage?.path} name={previewImage?.name} thumbnail={previewImage?.thumbnail} onClose={() => setPreviewImage(undefined)} />

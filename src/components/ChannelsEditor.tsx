@@ -29,6 +29,7 @@ export function ChannelsEditor({ connections, channels, disabled, onChange, onMa
   const rows = Array.from({ length: MAX_CHANNELS }, (_, i) => channels[i] ?? { connectionId: "", modelId: "" });
   const [modelLists, setModelLists] = useState<Record<string, ModelOption[]>>({});
   const [openMenu, setOpenMenu] = useState<number | null>(null);
+  const [error, setError] = useState("");
   const [fetching, setFetching] = useState<string | null>(null);
   const [expanded, setExpanded] = useState(() => channels.slice(1).some((channel) => channel.connectionId));
   const menuRefs = useRef<(HTMLDivElement | null)[]>([]);
@@ -38,6 +39,20 @@ export function ChannelsEditor({ connections, channels, disabled, onChange, onMa
     if (channels.slice(1).some((channel) => channel.connectionId)) setExpanded(true);
   }, [channels]);
 
+  useEffect(() => {
+    if (openMenu === null) return;
+    const outside = (e: PointerEvent) => {
+      if (!menuRefs.current[openMenu]?.contains(e.target as Node)) setOpenMenu(null);
+    };
+    const close = (e: KeyboardEvent) => { if (e.key === "Escape") setOpenMenu(null); };
+    document.addEventListener("pointerdown", outside);
+    document.addEventListener("keydown", close);
+    return () => {
+      document.removeEventListener("pointerdown", outside);
+      document.removeEventListener("keydown", close);
+    };
+  }, [openMenu]);
+
   function updateRow(index: number, patch: Partial<ApiChannel>) {
     const next = rows.map((row, i) => (i === index ? { ...row, ...patch } : row));
     onChange(next);
@@ -45,14 +60,14 @@ export function ChannelsEditor({ connections, channels, disabled, onChange, onMa
 
   async function fetchModels(row: ApiChannel, index: number) {
     if (!row.connectionId || fetching) return;
+    setError("");
     setFetching(row.connectionId);
     try {
       const fetched = await backend.listModels(row.connectionId, true);
       setModelLists((cur) => ({ ...cur, [row.connectionId]: fetched }));
       if (onModelsRefreshed) onModelsRefreshed(row.connectionId, fetched);
     } catch (reason) {
-      // 获取失败时保留缓存列表
-      void reason;
+      setError("获取模型失败：" + String(reason));
     } finally {
       setFetching(null);
     }
@@ -74,9 +89,10 @@ export function ChannelsEditor({ connections, channels, disabled, onChange, onMa
         <span className="adv-label">模型渠道 <em>{enabledCount || 0}/{MAX_CHANNELS}</em></span>
         <div className="channel-header-actions">
           <button className="text-button" onClick={() => setExpanded((value) => !value)} aria-expanded={expanded}>{expanded ? <ChevronsUp size={14} /> : <Plus size={14} />}{expanded ? "收起备用" : "添加备用渠道"}</button>
-          <button className="button small" onClick={onManage}><Settings2 size={14} />管理连接</button>
+          <button className="icon-button mini" title="管理连接" aria-label="管理连接" onClick={onManage}><Settings2 size={14} /></button>
         </div>
       </div>
+      {error && <span role="alert" className="danger">{error}</span>}
       {rows.map((row, i) => (i === 0 || expanded) && (
         <div className="channel-row" key={i}>
           <span className="channel-idx">{i === 0 ? "主渠道" : `备用 ${i}`}</span>
@@ -117,11 +133,11 @@ export function ChannelsEditor({ connections, channels, disabled, onChange, onMa
               onClick={() => toggleMenu(i, row)}
             ><ChevronDown size={13} /></button>
             {openMenu === i && (
-              <div className="channel-model-menu" ref={(el) => { menuRefs.current[i] = el; }}>
+              <div className="channel-model-menu">
                 {modelsFor(row.connectionId).map((m) => (
                   <button key={m.id} className="menu-item" onClick={() => { updateRow(i, { modelId: m.id }); setOpenMenu(null); }}><span className="model-id">{m.id}</span><small>{m.name}</small></button>
                 ))}
-                {modelsFor(row.connectionId).length === 0 && <div className="muted">无模型缓存，点击刷新获取</div>}
+                {modelsFor(row.connectionId).length === 0 && <div className="muted">暂无模型</div>}
               </div>
             )}
           </div>

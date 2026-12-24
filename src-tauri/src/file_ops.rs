@@ -19,7 +19,7 @@ const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "tif", 
 pub const AI_SELECTED_DIR: &str = ".ai-selected";
 pub const AI_REJECTED_DIR: &str = ".ai-rejected";
 
-fn is_image(path: &Path) -> bool {
+pub(crate) fn is_image(path: &Path) -> bool {
     path.extension()
         .and_then(|v| v.to_str())
         .map(|v| IMAGE_EXTENSIONS.contains(&v.to_ascii_lowercase().as_str()))
@@ -150,6 +150,9 @@ pub fn select_images(
 
 /// 扫描文件夹内全部图片（递归，跳过隐藏项），返回排序去重后的路径。
 pub fn scan_images(folder: &Path, recursive: bool) -> Result<Vec<std::path::PathBuf>, String> {
+    if !folder.is_dir() {
+        return Err(format!("图片目录不存在：{}", folder.display()));
+    }
     let mut paths = Vec::new();
     if recursive {
         let entries = WalkDir::new(folder)
@@ -158,18 +161,17 @@ pub fn scan_images(folder: &Path, recursive: bool) -> Result<Vec<std::path::Path
             .filter_entry(|entry| {
                 entry.depth() == 0 || !entry.file_name().to_string_lossy().starts_with('.')
             });
-        for entry in entries.filter_map(Result::ok) {
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("扫描图片目录失败：{e}"))?;
             if entry.file_type().is_file() && is_image(entry.path()) {
                 paths.push(entry.path().to_path_buf());
             }
         }
     } else {
-        for entry in fs::read_dir(folder)
-            .map_err(|e| e.to_string())?
-            .filter_map(Result::ok)
-        {
+        for entry in fs::read_dir(folder).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
             let path = entry.path();
-            if path.is_file() && is_image(&path) {
+            if entry.file_type().map_err(|e| e.to_string())?.is_file() && is_image(&path) {
                 paths.push(path);
             }
         }
@@ -212,42 +214,57 @@ pub fn sample_paths(
     Ok((kept, paths))
 }
 
-/// 把未保留的图片移动到 `<folder>/.refusal/`。同名冲突时跳过并报告。
+/// 只归档预览里明确排除的项，避免误移预览后新增的文件。保留相对路径和同名标签。
 pub fn apply_sample_refusal(
     folder: &Path,
     kept: &[String],
+    refused: &[String],
 ) -> Result<(Vec<String>, Vec<String>), String> {
-    let refusal_dir = folder.join(".refusal");
     let mut moved = Vec::new();
     let mut skipped = Vec::new();
-    if kept.is_empty() {
-        // 空清单视为全部保留（防误移）
+    if kept.is_empty() || refused.is_empty() {
         return Ok((moved, skipped));
     }
-    let kept_set: HashSet<String> = kept.iter().map(|p| p.to_ascii_lowercase()).collect();
-    let all = scan_images(folder, false)?;
-    for path in all {
-        let lower = path.to_string_lossy().to_ascii_lowercase();
-        if kept_set.contains(&lower) {
+    let root = normalize_display_path(fs::canonicalize(folder).map_err(|e| e.to_string())?);
+    let canonical = |s: &str| {
+        fs::canonicalize(s)
+            .ok()
+            .map(normalize_display_path)
+            .filter(|p| {
+                p.is_file()
+                    && is_image(p)
+                    && p.strip_prefix(&root).is_ok_and(|r| {
+                        !r.iter().any(|part| part.to_string_lossy().starts_with('.'))
+                    })
+            })
+    };
+    let keep: HashSet<_> = kept.iter().filter_map(|p| canonical(p)).collect();
+    if keep.is_empty() {
+        return Err("保留项已失效，请重新抽选".into());
+    }
+    let caption_key = |p: &Path| caption_path(p).to_string_lossy().to_lowercase();
+    let kept_captions: HashSet<_> = keep.iter().map(|p| caption_key(p)).collect();
+    let archive = root.join(".refusal");
+    for value in refused {
+        let Some(path) = canonical(value) else {
+            skipped.push(value.clone());
             continue;
-        }
-        let file_name = path.file_name().and_then(|v| v.to_str()).unwrap_or("image");
-        if path
-            .to_string_lossy()
-            .to_ascii_lowercase()
-            .starts_with(&refusal_dir.to_string_lossy().to_ascii_lowercase())
+        };
+        let relative = path.strip_prefix(&root).map_err(|e| e.to_string())?;
+        let target = archive.join(relative);
+        if kept_captions.contains(&caption_key(&path))
+            || target.exists()
+            || caption_path(&target).exists()
         {
-            continue; // 已在 .refusal 内
-        }
-        let target = refusal_dir.join(file_name);
-        if target.exists() {
-            skipped.push(path.to_string_lossy().into_owned());
+            skipped.push(value.clone());
             continue;
         }
-        std::fs::create_dir_all(&refusal_dir).map_err(|e| e.to_string())?;
-        std::fs::rename(&path, &target)
-            .map_err(|e| format!("移动 {} 失败：{e}", path.display()))?;
-        moved.push(path.to_string_lossy().into_owned());
+        if !safe_destination(&root, &target) {
+            skipped.push(value.clone());
+            continue;
+        }
+        move_image_and_caption(&root, &path, &target)?;
+        moved.push(value.clone());
     }
     Ok((moved, skipped))
 }
@@ -260,11 +277,28 @@ fn ai_relative_path<'a>(root: &'a Path, source: &'a Path) -> Result<&'a Path, St
         .map_err(|_| "图片路径不在所选抽样文件夹内".to_string())
 }
 
-fn move_image_and_caption(source: &Path, target: &Path) -> Result<(), String> {
+fn safe_destination(root: &Path, target: &Path) -> bool {
+    target.starts_with(root)
+        && target
+            .ancestors()
+            .skip(1)
+            .take_while(|p| *p != root)
+            .all(|p| {
+                !p.exists()
+                    || fs::canonicalize(p)
+                        .map(normalize_display_path)
+                        .is_ok_and(|resolved| resolved == p)
+            })
+}
+
+fn move_image_and_caption(root: &Path, source: &Path, target: &Path) -> Result<(), String> {
+    if !source.is_file() || !is_image(source) || !safe_destination(root, target) {
+        return Err("图片或归档位置无效".into());
+    }
     if source == target {
         return Ok(());
     }
-    if target.exists() {
+    if target.exists() || caption_path(target).exists() {
         return Err(format!("目标文件已存在：{}", target.display()));
     }
     let parent = target.parent().ok_or("目标目录无效")?;
@@ -305,7 +339,7 @@ pub fn move_ai_sample_image(
         AI_REJECTED_DIR
     };
     let target = root.join(bucket).join(relative);
-    move_image_and_caption(&source, &target)?;
+    move_image_and_caption(&root, &source, &target)?;
     Ok((
         target.to_string_lossy().into_owned(),
         caption_path(&target).to_string_lossy().into_owned(),
@@ -323,7 +357,7 @@ pub fn return_ai_sample_image(folder: &Path, source: &Path) -> Result<(String, S
         .or_else(|_| source.strip_prefix(root.join(AI_REJECTED_DIR)))
         .map_err(|_| "图片不在 AI 结果目录中".to_string())?;
     let target = root.join(relative);
-    move_image_and_caption(&source, &target)?;
+    move_image_and_caption(&root, &source, &target)?;
     Ok((
         target.to_string_lossy().into_owned(),
         caption_path(&target).to_string_lossy().into_owned(),
@@ -341,6 +375,9 @@ pub fn reset_ai_sample(folder: &Path) -> Result<(Vec<String>, Vec<String>), Stri
         if !bucket_root.exists() {
             continue;
         }
+        if !safe_destination(&root, &bucket_root.join("file")) {
+            return Err(format!("归档目录无效：{}", bucket_root.display()));
+        }
         let images = scan_images(&bucket_root, true)?;
         for source in images {
             let relative = source
@@ -351,12 +388,18 @@ pub fn reset_ai_sample(folder: &Path) -> Result<(Vec<String>, Vec<String>), Stri
                 skipped.push(source.to_string_lossy().into_owned());
                 continue;
             }
-            move_image_and_caption(&source, &target)?;
+            move_image_and_caption(&root, &source, &target)?;
             restored.push(target.to_string_lossy().into_owned());
         }
-        // 仅在已没有图片时清理目录，冲突项仍会原样保留。
-        if scan_images(&bucket_root, true)?.is_empty() {
-            let _ = fs::remove_dir_all(&bucket_root);
+        // 只清理空目录。桶中可能还有独立标签、隐藏文件或其他用户文件。
+        for entry in WalkDir::new(&bucket_root)
+            .contents_first(true)
+            .into_iter()
+            .flatten()
+        {
+            if entry.file_type().is_dir() {
+                let _ = fs::remove_dir(entry.path());
+            }
         }
     }
     Ok((restored, skipped))
@@ -1119,6 +1162,50 @@ mod tests {
     }
 
     #[test]
+    fn sampling_archives_only_previewed_files_with_captions_and_relative_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let name = |rel: &str| root.join(rel).to_string_lossy().into_owned();
+        for folder in ["nested", ".refusal", ".hidden"] {
+            fs::create_dir(root.join(folder)).unwrap();
+        }
+        for path in [
+            "keep.jpg",
+            "keep.png",
+            "keep.txt",
+            "nested/a.jpg",
+            "nested/a.txt",
+            "new.png",
+            "conflict.jpg",
+            ".refusal/conflict.txt",
+            ".hidden/b.jpg",
+        ] {
+            fs::write(root.join(path), path).unwrap();
+        }
+        let refused = ["keep.png", "conflict.jpg", ".hidden/b.jpg", "nested/a.jpg"].map(name);
+        let (moved, skipped) = apply_sample_refusal(root, &[name("keep.jpg")], &refused).unwrap();
+        assert_eq!(moved, [name("nested/a.jpg")]);
+        assert_eq!(skipped, refused[..3]);
+        for path in [
+            "keep.jpg",
+            "keep.png",
+            "keep.txt",
+            "new.png",
+            "conflict.jpg",
+            ".hidden/b.jpg",
+        ] {
+            assert!(root.join(path).exists());
+        }
+        assert_eq!(
+            fs::read_to_string(root.join(".refusal/nested/a.txt")).unwrap(),
+            "nested/a.txt"
+        );
+        assert!(!root.join("nested/a.txt").exists());
+        assert!(apply_sample_refusal(root, &[name("lost.png")], &[name("new.png")]).is_err());
+        assert!(scan_images(&root.join("missing"), true).is_err());
+    }
+
+    #[test]
     fn ai_sample_moves_immediately_and_reset_restores_relative_paths_and_caption() {
         let dir = tempfile::tempdir().unwrap();
         let nested = dir.path().join("nested");
@@ -1147,7 +1234,10 @@ mod tests {
         let (selected_again, _) = move_ai_sample_image(dir.path(), &image, true).unwrap();
         assert!(selected_again.contains(AI_SELECTED_DIR));
 
+        let notes = dir.path().join(AI_SELECTED_DIR).join("notes.txt");
+        fs::write(&notes, "do not delete").unwrap();
         let (restored, skipped) = reset_ai_sample(dir.path()).unwrap();
+        assert_eq!(fs::read_to_string(notes).unwrap(), "do not delete");
         assert!(skipped.is_empty());
         assert_eq!(restored.len(), 1);
         assert!(image.exists());

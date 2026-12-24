@@ -35,8 +35,8 @@
       "nsis"
     ],
     "category": "DeveloperTool",
-    "shortDescription": "LoRA 图像数据集打标与修订工具",
-    "longDescription": "支持多 API、多 Key 并发、标签生成、模型复核、批量文本编辑和版本恢复。",
+    "shortDescription": "LoRA 数据集打标与 Anima 训练工作台",
+    "longDescription": "支持图片抽选、自动打标、模型复核、批量编辑、版本恢复、Anima LoRA 训练和模型后处理。",
     "windows": {
       "nsis": {
         "installMode": "currentUser",
@@ -51,22 +51,6 @@
       "icons/128x128.png",
       "icons/icon.ico"
     ],
-    "resources": [
-      "resources/onnxruntime/onnxruntime.dll",
-      "resources/onnxruntime/onnxruntime_providers_cuda.dll",
-      "resources/onnxruntime/onnxruntime_providers_shared.dll",
-      "resources/cuda/cudart64_12.dll",
-      "resources/cuda/cublas64_12.dll",
-      "resources/cuda/cublasLt64_12.dll",
-      "resources/cuda/cufft64_11.dll",
-      "resources/cuda/cudnn64_9.dll",
-      "resources/cuda/cudnn_adv64_9.dll",
-      "resources/cuda/cudnn_cnn64_9.dll",
-      "resources/cuda/cudnn_engines_precompiled64_9.dll",
-      "resources/cuda/cudnn_engines_runtime_compiled64_9.dll",
-      "resources/cuda/cudnn_graph64_9.dll",
-      "resources/cuda/cudnn_heuristic64_9.dll",
-      "resources/cuda/cudnn_ops64_9.dll"
-    ]
+    "resources": ["resources/"]
   }
 }

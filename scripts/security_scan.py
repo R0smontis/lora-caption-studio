@@ -49,14 +49,13 @@ def main():
     failures = 0
 
     # 1) source scan
-    for dirpath, _, files in os.walk(ROOT):
-        if any(part in dirpath for part in ("node_modules", "target", ".git", "dist")):
-            continue
+    for dirpath, dirs, files in os.walk(ROOT):
+        dirs[:] = [d for d in dirs if d not in {"node_modules", "target", ".git", "dist"}]
         for name in files:
             if not name.endswith((".rs", ".ts", ".tsx", ".js", ".json", ".css", ".html")):
                 continue
             path = os.path.join(dirpath, name)
-            rel = os.path.relpath(path, ROOT)
+            rel = os.path.relpath(path, ROOT).replace(os.sep, "/")
             if rel in ALLOWLIST:
                 continue
             try:
@@ -68,21 +67,23 @@ def main():
                 failures += 1
                 print(f"[FAIL] source {rel}:")
                 for pattern, value in hits:
-                    print(f"   {pattern} -> {value[:60]!r}")
+                    print(f"   {pattern} -> match of length {len(value)}")
 
     # 2) built bundle scan
-    if os.path.isdir(DIST):
-        for name in os.listdir(DIST):
-            path = os.path.join(DIST, name)
-            if not os.path.isfile(path):
+    if not os.path.isfile(os.path.join(DIST, "index.html")):
+        print("[warn] no frontend build found, run npm.cmd run build to scan the bundle")
+    for dirpath, _, files in os.walk(DIST):
+        for name in files:
+            if not name.endswith((".js", ".mjs", ".json", ".css", ".html", ".map")):
                 continue
-            text = open(path, encoding="utf-8", errors="replace").read()
-            hits = scan_text(path, text)
+            path = os.path.join(dirpath, name)
+            with open(path, encoding="utf-8", errors="replace") as source:
+                hits = scan_text(path, source.read())
             if hits:
                 failures += 1
-                print(f"[FAIL] bundle {name}:")
+                print(f"[FAIL] bundle {os.path.relpath(path, DIST)}:")
                 for pattern, value in hits:
-                    print(f"   {pattern} -> {value[:60]!r}")
+                    print(f"   {pattern} -> match of length {len(value)}")
 
     # 3) report runtime artifact coverage (Rust tests own these assertions)
     print("[info] DPAPI secrets, log redaction and header vault covered by cargo tests:")
@@ -91,7 +92,7 @@ def main():
     if failures:
         print(f"\nRESULT: FAIL ({failures} file(s) with suspicious literals)")
         sys.exit(1)
-    print("\nRESULT: PASS — no plaintext credentials in source or bundle")
+    print("\nRESULT: PASS — no suspicious credentials found in scanned files")
 
 
 if __name__ == "__main__":

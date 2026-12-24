@@ -1,3 +1,4 @@
+mod anima;
 #[cfg(test)]
 mod e2e;
 mod file_ops;
@@ -32,7 +33,6 @@ use std::{
     sync::Arc,
 };
 use tauri::{AppHandle, Emitter, Manager, State};
-use uuid::Uuid;
 
 #[tauri::command]
 async fn bootstrap(runtime: State<'_, Arc<AppRuntime>>) -> Result<BootstrapData, String> {
@@ -228,27 +228,30 @@ async fn test_connection(
     Ok(result)
 }
 
+fn caption_history(
+    storage: &Storage,
+) -> Result<(file_ops::ReviewedSet, file_ops::RevisionCounts), String> {
+    let reviewed = storage
+        .list_reviewed_caption_paths()?
+        .into_iter()
+        .map(|p| p.to_lowercase())
+        .collect();
+    let revisions = storage
+        .count_revised_per_caption()?
+        .into_iter()
+        .map(|(p, n)| (p.to_lowercase(), n))
+        .collect();
+    Ok((reviewed, revisions))
+}
+
 #[tauri::command]
 async fn select_images(
     runtime: State<'_, Arc<AppRuntime>>,
     multiple: bool,
 ) -> Result<Vec<ImageJob>, String> {
-    let reviewed: file_ops::ReviewedSet = runtime
-        .storage
-        .list_reviewed_caption_paths()
-        .map(|paths| paths.into_iter().map(|p| p.to_lowercase()).collect())
-        .unwrap_or_default();
-    let revision_counts: file_ops::RevisionCounts = runtime
-        .storage
-        .count_revised_per_caption()
-        .map(|counts| {
-            counts
-                .into_iter()
-                .map(|(p, n)| (p.to_lowercase(), n))
-                .collect()
-        })
-        .unwrap_or_default();
+    let storage = runtime.storage.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let (reviewed, revision_counts) = caption_history(&storage)?;
         file_ops::select_images(multiple, &reviewed, &revision_counts)
     })
     .await
@@ -260,22 +263,9 @@ async fn select_folder(
     runtime: State<'_, Arc<AppRuntime>>,
     recursive: bool,
 ) -> Result<Vec<ImageJob>, String> {
-    let reviewed: file_ops::ReviewedSet = runtime
-        .storage
-        .list_reviewed_caption_paths()
-        .map(|paths| paths.into_iter().map(|p| p.to_lowercase()).collect())
-        .unwrap_or_default();
-    let revision_counts: file_ops::RevisionCounts = runtime
-        .storage
-        .count_revised_per_caption()
-        .map(|counts| {
-            counts
-                .into_iter()
-                .map(|(p, n)| (p.to_lowercase(), n))
-                .collect()
-        })
-        .unwrap_or_default();
+    let storage = runtime.storage.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let (reviewed, revision_counts) = caption_history(&storage)?;
         file_ops::select_folder(recursive, &reviewed, &revision_counts)
     })
     .await
@@ -381,20 +371,11 @@ fn list_local_models(runtime: State<'_, Arc<AppRuntime>>) -> Vec<local_model::Lo
 
 /// 选择文件夹并返回路径（供抽选流程使用）。
 #[tauri::command]
-fn select_folder_path(_recursive: bool) -> Option<String> {
-    let dialog = rfd::FileDialog::new();
-    dialog
+async fn select_folder_path() -> Option<String> {
+    rfd::AsyncFileDialog::new()
         .pick_folder()
-        .map(|p| p.to_string_lossy().into_owned())
-}
-
-/// 扫描文件夹内全部图片路径（供抽选预览使用，不移动任何文件）。
-#[tauri::command]
-fn scan_folder_paths(folder: String, recursive: bool) -> Result<Vec<String>, String> {
-    Ok(file_ops::scan_images(Path::new(&folder), recursive)?
-        .into_iter()
-        .map(|p| p.to_string_lossy().into_owned())
-        .collect())
+        .await
+        .map(|p| p.path().to_string_lossy().into_owned())
 }
 
 /// 扫描文件夹并返回完整任务条目，供 AI 抽样保留已有标签状态。
@@ -404,22 +385,9 @@ async fn scan_folder_jobs(
     folder: String,
     recursive: bool,
 ) -> Result<Vec<ImageJob>, String> {
-    let reviewed: file_ops::ReviewedSet = runtime
-        .storage
-        .list_reviewed_caption_paths()
-        .map(|paths| paths.into_iter().map(|path| path.to_lowercase()).collect())
-        .unwrap_or_default();
-    let revision_counts: file_ops::RevisionCounts = runtime
-        .storage
-        .count_revised_per_caption()
-        .map(|counts| {
-            counts
-                .into_iter()
-                .map(|(path, count)| (path.to_lowercase(), count))
-                .collect()
-        })
-        .unwrap_or_default();
+    let storage = runtime.storage.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let (reviewed, revision_counts) = caption_history(&storage)?;
         file_ops::scan_images(Path::new(&folder), recursive)?
             .into_iter()
             .map(|path| file_ops::image_job(&path, &reviewed, &revision_counts))
@@ -436,62 +404,35 @@ async fn sample_images(
     folder: String,
     count: usize,
     recursive: bool,
-) -> Result<Vec<ImageJob>, String> {
-    let reviewed: file_ops::ReviewedSet = runtime
-        .storage
-        .list_reviewed_caption_paths()
-        .map(|paths| paths.into_iter().map(|p| p.to_lowercase()).collect())
-        .unwrap_or_default();
-    let revision_counts: file_ops::RevisionCounts = runtime
-        .storage
-        .count_revised_per_caption()
-        .map(|counts| {
-            counts
+) -> Result<(Vec<ImageJob>, Vec<ImageJob>), String> {
+    let storage = runtime.storage.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (reviewed, revision_counts) = caption_history(&storage)?;
+        let (kept, refused) = file_ops::sample_paths(Path::new(&folder), recursive, count)?;
+        let jobs = |paths: Vec<PathBuf>| {
+            paths
                 .into_iter()
-                .map(|(p, n)| (p.to_lowercase(), n))
-                .collect()
-        })
-        .unwrap_or_default();
-    let (kept, _) = file_ops::sample_paths(Path::new(&folder), recursive, count)?;
-    Ok(kept
-        .into_iter()
-        .map(|path| {
-            file_ops::image_job(&path, &reviewed, &revision_counts).unwrap_or_else(|error| {
-                ImageJob {
-                    id: Uuid::new_v4().to_string(),
-                    image_path: path.to_string_lossy().into_owned(),
-                    caption_path: path.with_extension("txt").to_string_lossy().into_owned(),
-                    file_name: path
-                        .file_name()
-                        .and_then(|v| v.to_str())
-                        .unwrap_or("image")
-                        .into(),
-                    thumbnail: None,
-                    caption: String::new(),
-                    reviewed: false,
-                    revision_count: 0,
-                    status: "pending".into(),
-                    selected: false,
-                    error: Some(error),
-                    error_kind: None,
-                    refusal: None,
-                    metrics: None,
-                    key_label: None,
-                    updated_at: None,
-                    sample_score: None,
-                }
-            })
-        })
-        .collect())
+                .map(|path| file_ops::image_job(&path, &reviewed, &revision_counts))
+                .collect::<Result<Vec<_>, String>>()
+        };
+        Ok((jobs(kept)?, jobs(refused)?))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// 应用抽样结果：把未保留的图片移入 `<folder>/.refusal/`，返回移动/跳过清单。
 #[tauri::command]
-fn apply_sample(
+async fn apply_sample(
     folder: String,
     kept_paths: Vec<String>,
+    refused_paths: Vec<String>,
 ) -> Result<(Vec<String>, Vec<String>), String> {
-    file_ops::apply_sample_refusal(Path::new(&folder), &kept_paths)
+    tauri::async_runtime::spawn_blocking(move || {
+        file_ops::apply_sample_refusal(Path::new(&folder), &kept_paths, &refused_paths)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// AI 抽样明确判断后立即移动图片与同名标签到 .ai-selected / .ai-rejected。
@@ -632,32 +573,29 @@ fn undo_edit_batch(
     runtime: State<'_, Arc<AppRuntime>>,
     batch_id: String,
 ) -> Result<UndoBatchResult, String> {
+    undo_batch(&runtime.storage, batch_id)
+}
+
+fn undo_batch(storage: &Storage, batch_id: String) -> Result<UndoBatchResult, String> {
     let mut result = UndoBatchResult {
+        restored_captions: HashMap::new(),
         batch_id: batch_id.clone(),
         restored: Vec::new(),
         skipped: Vec::new(),
         conflicts: Vec::new(),
         errors: Vec::new(),
     };
-    let mut versions = runtime.storage.versions_for_batch(&batch_id)?;
-    versions.reverse(); // earliest mutation first
-    let mut first_by_path: HashMap<String, &CaptionVersion> = HashMap::new();
-    for version in &versions {
-        first_by_path
+    // Storage returns newest first. An undo is a historical record, not
+    // another mutation of the original batch.
+    let versions = storage.versions_for_batch(&batch_id)?;
+    let mut changes: HashMap<String, (&str, &str)> = HashMap::new();
+    for version in versions.iter().filter(|v| v.source != CAPTION_SOURCE_UNDO) {
+        changes
             .entry(version.caption_path.clone())
-            .or_insert(version);
+            .and_modify(|(before, _)| *before = &version.old_content)
+            .or_insert((&version.old_content, &version.new_content));
     }
-    let mut latest_by_path: HashMap<String, &CaptionVersion> = HashMap::new();
-    for version in versions.iter().rev() {
-        latest_by_path.insert(version.caption_path.clone(), version);
-    }
-    for (path, first) in first_by_path {
-        if result.restored.contains(&path)
-            || result.skipped.contains(&path)
-            || result.conflicts.contains(&path)
-        {
-            continue;
-        }
+    for (path, (before, after)) in changes {
         let current = match file_ops::read_text(Path::new(&path)) {
             Ok(value) => value,
             Err(error) => {
@@ -665,24 +603,25 @@ fn undo_edit_batch(
                 continue;
             }
         };
-        let expected_new = latest_by_path
-            .get(&path)
-            .map(|version| version.new_content.clone())
-            .unwrap_or_default();
-        if current == expected_new {
-            match runtime.storage.commit_mutation(
+        if current == before {
+            result.skipped.push(path);
+        } else if current == after {
+            match storage.commit_mutation(
                 &path,
                 &current,
-                &first.old_content,
+                before,
                 CAPTION_SOURCE_UNDO,
                 Some(&batch_id),
                 "batch_undo",
             ) {
-                Ok(_) => result.restored.push(path),
+                Ok(_) => {
+                    result
+                        .restored_captions
+                        .insert(path.clone(), before.to_string());
+                    result.restored.push(path);
+                }
                 Err(error) => result.errors.push((path, error)),
             }
-        } else if current == first.old_content {
-            result.skipped.push(path);
         } else {
             result.conflicts.push(path);
         }
@@ -691,7 +630,24 @@ fn undo_edit_batch(
 }
 
 pub fn run() {
+    anima::capture_environment();
     tauri::Builder::default()
+        .manage(anima::AnimaRuntime::default())
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if window.state::<anima::AnimaRuntime>().active()
+                    && rfd::MessageDialog::new()
+                        .set_title("退出 LoRA Caption Studio")
+                        .set_description("训练尚未结束，退出会停止训练。确认退出？")
+                        .set_level(rfd::MessageLevel::Warning)
+                        .set_buttons(rfd::MessageButtons::YesNo)
+                        .show()
+                        != rfd::MessageDialogResult::Yes
+                {
+                    api.prevent_close();
+                }
+            }
+        })
         .setup(|app| {
             let app_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
             let storage = Storage::open(&app_dir)?;
@@ -821,6 +777,11 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             bootstrap,
+            anima::start_anima_training,
+            anima::anima_training_status,
+            anima::stop_anima_training,
+            anima::inspect_anima_trainer,
+            anima::select_anima_weights,
             save_connection,
             delete_connection,
             list_models,
@@ -842,7 +803,6 @@ pub fn run() {
             list_reviewed_paths,
             ignore_review_error,
             select_folder_path,
-            scan_folder_paths,
             scan_folder_jobs,
             sample_images,
             apply_sample,

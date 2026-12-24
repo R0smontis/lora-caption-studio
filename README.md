@@ -1,6 +1,6 @@
 # LoRA Caption Studio
 
-Windows 桌面端 LoRA 数据集打标、复核与文本整理工具（Tauri 2 + React + Rust）。支持主流云端多模态 API（含多渠道叠加与思考模型）与本地 WD Tagger 离线打标（CUDA / DirectML / CPU 自动回退）。
+Windows 桌面端 LoRA 数据集打标、复核、Anima 训练与模型后处理工作台（Tauri 2 + React + Rust）。支持主流云端多模态 API（含多渠道叠加与思考模型）与本地 WD Tagger 离线打标（CUDA / DirectML / CPU 自动回退）。
 
 ---
 ## 快速开始
@@ -13,7 +13,24 @@ Windows 桌面端 LoRA 数据集打标、复核与文本整理工具（Tauri 2 +
 4. **启动打标/复核**：
    - 点击「开始打标」，标签自动写入同名 `.txt`；
    - 或切换至「模型复核」，对照已有标签进行针对性修正；支持随时中止，后续重开自动跳过已处理项目。
-5. **精细整理**：使用「批量编辑」增删修改标签，或在「版本历史」中随时对比差异并按批次批量恢复历史状态。
+5. **精细整理**　切换列表、缩略图和标签词频检查当前筛选结果，用「批量编辑」统一标签。「版本历史」支持单文件恢复和批次撤销。
+6. **训练**　勾选需要的图片后点「送入训练」。未勾选时使用全部打标列表。也可以在「Anima 训练」直接选择本地训练集。
+
+## Anima LoRA 训练
+
+### 首次配置
+
+1. 按 [anima_lora 安装说明](https://github.com/sorryhyun/anima_lora/blob/36d3f2dd88c08bdb5cbdb99b50081e64db0789ff/docs/installation/安装.md) 完成环境安装，再按 [上游指南](https://github.com/sorryhyun/anima_lora/blob/36d3f2dd88c08bdb5cbdb99b50081e64db0789ff/docs/guidelines/指南书.md) 准备模型。对接版本为 `sorryhyun/anima_lora@36d3f2d`，需要支持 `tasks.py preprocess-config`。Studio 不包含训练器、Python、CUDA 或训练权重。只选择可信的本地安装目录，启动时会执行其中的 Python 脚本。
+2. 在「训练环境」选择包含 `tasks.py`、`train.py`、`configs` 和 `.venv` 的根目录。Windows 使用该环境中的 `.venv\Scripts\pythonw.exe`。Studio 按进程环境变量、`ANIMA_DOTENV` 指定文件、训练器 `.env`、`configs/base.toml` 的顺序查找 `ANIMA_DIT`、`ANIMA_TEXT_ENCODER` 和 `ANIMA_VAE`，也可单独选择三个 `.safetensors` 文件。
+3. 指定可写的输出目录，建议放在原始图片目录之外。首次默认使用训练器内的 `output/caption-studio`。训练参数和模型路径保存在本机。训练器可能按自身设置下载词表等辅助文件，离线使用前请按上游指南备齐。
+
+### 运行与结果
+
+- 数据源可选打标列表、勾选项或本地文件夹。文件夹支持递归扫描。只有带非空同名 `.txt` 的图片参与训练，启动时重新读取磁盘文件。手动估算不会启动训练。
+- 选择标准或低显存预设，核对分辨率、Rank、Alpha、学习率、Batch Size、梯度累积与保存间隔。可覆盖自动推荐的 Epoch 和 Repeat。「复制参数」只复制配置片段。预计步数按有效批量计算，分桶和尾批会影响结果，以训练器回报的实际步数为准。
+- 每次运行创建独立目录。`source` 保存所选图片和 UTF-8 标签的编号副本，`dataset.toml` 指向本次运行的 `resized` 与 `cache`。预处理依次缩放、缓存 VAE 和文本编码，再运行 `train.py --method lora`。不同路径的同名图片互不覆盖。
+- 在训练页查看最近 100 行日志、步数、Loss 与显存。切换页面不影响后台训练。停止会结束本次训练进程树，没有自动断点续训。退出应用前如有训练正在运行会要求确认。失败或停止时保留工作目录，请根据磁盘空间自行清理副本和缓存。
+- 保存结果在 `checkpoints`，进度文件为 `progress.jsonl`，训练器日志目录为 `logs`。仅在进程成功退出并通过最终文件的 SafeTensors 头部与数据区检查后显示完成。「送入后处理」先检查元数据，手动选择「另存无元数据副本」才会写出新文件。
 
 ---
 
@@ -50,7 +67,7 @@ Windows 桌面端 LoRA 数据集打标、复核与文本整理工具（Tauri 2 +
 - **打标参数调校**：支持置信度阈值（Threshold）、最多标签数限制（Max Tags）以及下划线转换开关。
 
 ### 4. 智能抽选与数据集管理
-- **随机抽选**：从文件夹随机抽取指定数量图片打标，未选中图片可一键移入 `.refusal/` 归档。
+- **随机抽选**：从文件夹随机抽取指定数量图片，确认后将保留项加入打标列表，其余预览项连同同名 `.txt` 按相对路径移入 `.refusal/`。同名冲突和与保留项共用标签的图片会跳过。
 - **AI 智能抽样**：
   - 支持多轮迭代筛选（按用户自然语言要求过滤）；
   - 结果实时流转为「AI 通过 / 待分析 / AI 丢弃」，支持多轮评分与人工干预微调。
@@ -67,7 +84,7 @@ Windows 桌面端 LoRA 数据集打标、复核与文本整理工具（Tauri 2 +
 
 ### 6. 数据集辅助工具
 - **Tag 词频统计**：实时统计当前数据集高频词覆盖率与出现频次。
-- **Anima LoRA 训练参数设计器**：依据图片数量、LoRA 类型与显卡 Batch Size，根据模型规范自动测算最佳 Epoch、Repeat、Steps 并生成数据集 TOML 配置。
+- **Anima LoRA 训练**　从选片、参数估算到预处理、启动、监控、停止和导出，详见上方的训练说明。
 - **Safetensors 模型后处理**：批量清除 LoRA 模型的 `__metadata__` 私有训练参数，原文件保留并经 SHA-256 完整性校验。
 
 ---
@@ -80,7 +97,7 @@ Windows 桌面端 LoRA 数据集打标、复核与文本整理工具（Tauri 2 +
 |---|---|---|
 | **配置与元数据** | `caption-studio.db` (SQLite WAL) | 每日首次启动自动在线快照；配置每次更新自动备份最近 20 份快照 |
 | **敏感凭据** | `secrets.bin` | Windows DPAPI 用户级加密存储，内存按需解密，日志全脱敏 |
-| **本地模型** | `models\` | 独立目录存储，重装与版本升级均原样保留 |
+| **本地打标模型** | 文档目录下的 `LoRA Caption Studio/models` | 可用 `LORA_CAPTION_MODEL_DIR` 覆盖 |
 | **灾难恢复** | 损坏自动隔离 | 若 DB 或凭据文件被外部损坏，自动隔离为 `.corrupt` 并以干净状态启动，杜绝白屏崩溃 |
 
 > **提示**：更新或重新安装客户端**不会丢失任何模型和配置**。
@@ -90,13 +107,13 @@ Windows 桌面端 LoRA 数据集打标、复核与文本整理工具（Tauri 2 +
 ## 开发与构建
 
 ### 环境要求
-- Node.js >= 18 + npm
-- Rust >= 1.80 + Cargo
+- Node.js 22.12+ 与 npm（本次构建为 Node.js 24）
+- Rust stable 与 Cargo
 - Windows 10/11 x64
 
 ### 本地开发
 ```powershell
-npm.cmd install
+npm.cmd ci
 npm.cmd test
 cargo test --manifest-path src-tauri\Cargo.toml
 npm.cmd run tauri dev
@@ -114,15 +131,23 @@ python scripts\security_scan.py                         # 源码凭据泄露审�
 
 ### 构建安装包
 ```powershell
-CI=false npm.cmd run tauri build
+$env:CI = "false"
+npm.cmd run tauri build
 ```
 - 输出程序：`src-tauri\target\release\lora-caption-studio.exe`
 - 输出安装包：`src-tauri\target\release\bundle\nsis\LoRA Caption Studio_0.1.0_x64-setup.exe`
 
 ### 运行时资源（源码编译说明）
-仓库排除大体积运行库以保持精简，自行打包前需将以下库放置在 `src-tauri/resources/`：
-- **`resources/onnxruntime/`**：`onnxruntime.dll`、`onnxruntime_providers_cuda.dll`、`onnxruntime_providers_shared.dll`（取自 NuGet `Microsoft.ML.OnnxRuntime.Gpu.Windows` 1.24+ 或 DirectML 包）。
-- **`resources/cuda/`**：CUDA 12.8 及 cuDNN 9 运行时动态库（`cudart64_12.dll`、`cublas64_12.dll`、`cublasLt64_12.dll`、`cufft64_11.dll` 与 `cudnn*64_9.dll`）。
+仓库不跟踪大体积运行库。`npm.cmd run tauri build -- --no-bundle` 生成发布程序。使用 Windows GNU 工具链打便携包时，请同时携带发布目录中的 `WebView2Loader.dll` 与 `resources` 文件夹。Windows 需安装 WebView2 Runtime。
+
+API 打标和 Anima 训练可以独立使用。WD Tagger 和本地推理测试需要兼容 `ort` 的 ONNX Runtime，可将 `onnxruntime.dll` 与其配套 DLL 放入 `src-tauri/resources/onnxruntime/`，或为开发环境设置 `ORT_DYLIB_PATH`。CPU 版本已用 ONNX Runtime 1.27.0 验证。GPU 推理依赖所用发行包提供的 CUDA 或 DirectML 执行提供程序，CUDA 的配套运行库放在 `src-tauri/resources/cuda/`。构建时会复制 `resources` 中的文件，请勿放入私有配置或训练权重。
+
+Windows 子进程测试可指定已有的 Python 3.11+ 虚拟环境。测试使用临时数据和替身脚本，验证参数传递、进度解析、预处理失败和停止进程树，不调用 GPU。
+
+```powershell
+$env:ANIMA_TEST_VENV = (Resolve-Path .venv).Path
+cargo test --locked --manifest-path src-tauri\Cargo.toml --lib windows_subprocess_smoke -- --ignored
+```
 
 ---
 

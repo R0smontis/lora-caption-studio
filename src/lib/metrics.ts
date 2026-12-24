@@ -11,6 +11,7 @@ export function summarizeJobs(jobs: ImageJob[]): DashboardStats {
     revised: jobs.filter((j) => (j.revisionCount ?? 0) > 0).length,
     refused: jobs.filter((j) => j.status === "refused").length,
     failed: jobs.filter((j) => j.status === "failed").length,
+    noResponse: jobs.filter((j) => j.status === "no_response").length,
     skipped: jobs.filter((j) => j.status === "skipped").length,
     cancelled: jobs.filter((j) => j.status === "cancelled").length,
     inputTokens: jobs.reduce((sum, j) => sum + (j.metrics?.inputTokens ?? 0), 0),

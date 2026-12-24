@@ -1,27 +1,24 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { Virtuoso } from "react-virtuoso";
+import { TaskWorkspace, useJobFilters } from "./components/TaskWorkspace";
+export { searchJobs, sortJobs } from "./components/TaskWorkspace";
+import studioIcon from "../src-tauri/icons/128x128.png";
 import {
-  Activity, ArrowDown, ArrowUp, BarChart3, Calculator, CheckCircle2, ChevronRight, CircleAlert, Clock3, Copy, Edit3,
-  FileImage, FilePlus2, FolderOpen, History, ImagePlus, KeyRound, Layers3, Moon, Play,
-  Plus, RefreshCcw, RotateCcw, Save, Settings2, Shuffle, SlidersHorizontal, Sparkles, Square, Sun, Tags,
+  Activity, BarChart3, Cpu, CheckCircle2, ChevronRight, CircleAlert, Clock3, Copy,
+  FilePlus2, FolderOpen, History, ImagePlus, KeyRound, Layers3, Moon, Play,
+  Plus, RefreshCcw, RotateCcw, Save, Settings2, Shuffle, SlidersHorizontal, Sparkles, Square, Sun, Monitor,
   Trash2, WandSparkles, Zap, ShieldCheck
 } from "lucide-react";
 import { ApiModelSelector } from "./components/ApiModelSelector";
-import { AnimaTrainingDesigner } from "./components/AnimaTrainingDesigner";
 import { BatchEditDialog } from "./components/BatchEditDialog";
 import { ConnectionsView } from "./components/ConnectionsView";
 import { DetailDrawer } from "./components/DetailDrawer";
 import { ImageLightbox } from "./components/ImageLightbox";
 import { LocalModelPicker } from "./components/LocalModelPicker";
 import { ChannelsEditor } from "./components/ChannelsEditor";
-import { SampleView } from "./components/SampleView";
-import { LogPanel } from "./components/LogPanel";
 import { PostprocessView } from "./components/PostprocessView";
-import { TagFrequencyPanel } from "./components/TagFrequencyPanel";
 import { backend } from "./lib/backend";
 import { createRevisionPreset, createTagPreset } from "./lib/defaults";
-import { summarizeJobs } from "./lib/metrics";
 import { BUILTIN_RULE_INFO } from "./lib/refusal";
 import { buildThinkingRequestParams, detectThinkingFamily, type ThinkingMode } from "./lib/thinking";
 import type {
@@ -31,13 +28,11 @@ import type {
   StatsGroupBy, TagPreset, TaskEvent, UndoBatchResult,
 } from "./types";
 
+const AnimaTrainingDesigner = lazy(() => import("./components/AnimaTrainingDesigner").then(module => ({ default: module.AnimaTrainingDesigner })));
+const SampleView = lazy(() => import("./components/SampleView").then(module => ({ default: module.SampleView })));
+
 type Theme = "system" | "light" | "dark";
 type View = "tasks" | "sample" | "connections" | "history" | "stats" | "postprocess" | "anima";
-
-const statusLabel: Record<ImageJob["status"], string> = {
-  pending: "等待", running: "处理中", succeeded: "已完成", revised: "已修订",
-  no_response: "无响应", refused: "疑似拒绝", failed: "失败", skipped: "已跳过", cancelled: "已取消"
-};
 
 function isTauri() {
   return "__TAURI_INTERNALS__" in window;
@@ -92,18 +87,6 @@ export function shouldHandleMainTaskEvent(event: TaskEvent): boolean {
   return event.scope !== "ai_sample";
 }
 
-/** 关键词搜索：匹配文件名、标签内容、路径与错误信息（大小写不敏感）。 */
-export function searchJobs(jobs: ImageJob[], query: string): ImageJob[] {
-  const q = query.trim().toLocaleLowerCase();
-  if (!q) return jobs;
-  return jobs.filter((job) =>
-    job.fileName.toLocaleLowerCase().includes(q) ||
-    job.caption.toLocaleLowerCase().includes(q) ||
-    job.imagePath.toLocaleLowerCase().includes(q) ||
-    (job.error ?? "").toLocaleLowerCase().includes(q)
-  );
-}
-
 const TERMINAL_JOB_STATUSES = new Set<ImageJob["status"]>([
   "succeeded", "revised", "no_response", "refused", "failed", "skipped", "cancelled",
 ]);
@@ -117,22 +100,12 @@ export function mergeTaskJobUpdate(current: ImageJob, incoming: ImageJob): Image
   return {
     ...current,
     ...incoming,
+    id: current.id,
+    thumbnail: incoming.thumbnail ?? current.thumbnail,
     selected: TERMINAL_JOB_STATUSES.has(incoming.status) ? false : current.selected,
     reviewed: revised ? true : current.reviewed,
     revisionCount: revised ? (current.revisionCount ?? 0) + 1 : current.revisionCount,
   };
-}
-
-/** 按 文件名 / 修订次数 / 标签字数 排序；同值回退文件名自然序。 */
-export function sortJobs(jobs: ImageJob[], key: "name" | "revision" | "captionLength", asc: boolean): ImageJob[] {
-  const list = [...jobs];
-  const dir = asc ? 1 : -1;
-  list.sort((a, b) => {
-    if (key === "revision") return (((a.revisionCount ?? 0) - (b.revisionCount ?? 0)) * dir) || a.fileName.localeCompare(b.fileName, undefined, { numeric: true });
-    if (key === "captionLength") return ((a.caption.length - b.caption.length) * dir) || a.fileName.localeCompare(b.fileName, undefined, { numeric: true });
-    return a.fileName.localeCompare(b.fileName, undefined, { numeric: true }) * dir;
-  });
-  return list;
 }
 
 /** 批量恢复目标：同路径多版本只保留选中版本中最新（id 最大）的一个，按 id 升序恢复。 */
@@ -167,16 +140,22 @@ function App() {
   const [view, setView] = useState<View>("tasks");
   const [jobs, setJobs] = useState<ImageJob[]>([]);
   const [logs, setLogs] = useState<LogEntry[]>([]);
-  const [filter, setFilter] = useState<"all" | "succeeded" | "revised" | "refused" | "failed">("all");
-  const [sortKey, setSortKey] = useState<"name" | "revision" | "captionLength">("name");
-  const [sortAsc, setSortAsc] = useState(true);
-  const [query, setQuery] = useState("");
-  const [reviewFilter, setReviewFilter] = useState<"all" | "reviewed" | "unreviewed">("all");
   const [recursive, setRecursive] = useState(false);
   const [overwrite, setOverwrite] = useState(false);
   const [reviewAgain, setReviewAgain] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [batchId, setBatchId] = useState("");
+  const [starting, setStarting] = useState(false);
+  const batch = useRef<{ id: string; mode: JobKind } | null>(null);
+  const [checkpoint, setCheckpoint] = useState<string>();
+  const [training, setTraining] = useState(false);
+  const [trainingPage, setTrainingPage] = useState(0);
+  const mainRef = useRef<HTMLElement>(null);
+  useEffect(() => { if (mainRef.current) mainRef.current.scrollTop = 0; }, [view]);
+  function openTraining(useJobs = false) {
+    setTrainingPage(current => useJobs ? current + 1 : current || 1);
+    setView("anima");
+  }
   const [sampleRunning, setSampleRunning] = useState(false);
   const [frozen, setFrozen] = useState<ApiSelectionSnapshot>();
   const [keyRuntime, setKeyRuntime] = useState<ApiKeyRuntimeState[]>([]);
@@ -212,18 +191,11 @@ function App() {
 
   const preset = mode === "caption" ? tagPreset : revisionPreset;
   const presetList = mode === "caption" ? tagPresets : revisionPresets;
-  const selectedJobs = jobs.filter((job) => job.selected);
+  const selectedJobs = useMemo(() => jobs.filter((job) => job.selected), [jobs]);
   const targetJobs = selectedJobs.length ? selectedJobs : jobs;
-  const searchedJobs = useMemo(() => searchJobs(jobs, query), [jobs, query]);
-  const filteredJobs = useMemo(() => {
-    let list = filter === "all" ? searchedJobs : filter === "revised" ? searchedJobs.filter((job) => (job.revisionCount ?? 0) > 0) : searchedJobs.filter((job) => job.status === filter);
-    if (reviewFilter === "reviewed") list = list.filter((job) => job.reviewed);
-    if (reviewFilter === "unreviewed") list = list.filter((job) => !job.reviewed);
-    return list;
-  }, [searchedJobs, filter, reviewFilter]);
-  const visibleJobs = useMemo(() => sortJobs(filteredJobs, sortKey, sortAsc), [filteredJobs, sortKey, sortAsc]);
-  const stats = useMemo(() => summarizeJobs(jobs), [jobs]);
-  const running = Boolean(batchId);
+  const filters = useJobFilters(jobs);
+  const visibleJobs = filters.visible;
+  const running = starting || Boolean(batchId);
   const detailJob = jobs.find((job) => job.id === detailId);
 
   function addLog(level: LogEntry["level"], scope: LogEntry["scope"], message: string) {
@@ -276,7 +248,7 @@ function App() {
       setTagPreset({ ...tags[0], connectionId: tags[0].connectionId || data.connections[0]?.id || "" });
       setRevisionPreset({ ...revisions[0], connectionId: revisions[0].connectionId || data.connections[0]?.id || "" });
       addLog("success", "system", "本地数据库和加密凭据库已加载");
-      void backend.queryStats().then(setHistoricalStats);
+      void backend.queryStats().then(setHistoricalStats).catch(reason => addLog("warn", "system", "读取统计失败：" + String(reason)));
       void backend.listLocalModels().then(setLocalModels).catch(() => undefined);
     }).catch((reason) => {
       if (!active) return;
@@ -294,9 +266,14 @@ function App() {
 
   useEffect(() => {
     if (!isTauri()) return;
+    let disposed = false;
     let dispose: (() => void) | undefined;
     listen<TaskEvent>("task-event", ({ payload }) => {
-      if (!shouldHandleMainTaskEvent(payload)) return;
+      const currentBatch = batch.current;
+      if (!currentBatch || !shouldHandleMainTaskEvent(payload)) return;
+      if (currentBatch.id && payload.batchId !== currentBatch.id) return;
+      currentBatch.id = payload.batchId;
+      const mode = currentBatch.mode;
       if (payload.type === "log" && payload.message) addLog(payload.level ?? "info", mode, payload.message);
       if (payload.job) {
         setJobs((current) => current.map((job) =>
@@ -304,18 +281,21 @@ function App() {
         ));
       }
       if (payload.type === "completed") {
+        batch.current = null;
+        setStarting(false);
         setBatchId("");
         setFrozen(undefined);
         setKeyRuntime([]);
         if (payload.message) addLog(payload.message.includes("停止") ? "warn" : "success", mode, payload.message);
         void backend.queryStats().then(setHistoricalStats).catch(() => undefined);
       }
-    }).then((unlisten) => { dispose = unlisten; });
-    return () => dispose?.();
-  }, [mode]);
+    }).then((unlisten) => { if (disposed) unlisten(); else dispose = unlisten; });
+    return () => { disposed = true; dispose?.(); };
+  }, []);
 
   useEffect(() => {
     if (!isTauri()) return;
+    let disposed = false;
     let dispose: (() => void) | undefined;
     listen<LocalModelEvent>("local-model-event", ({ payload }) => {
       setLocalModels((current) => current.map((model) => model.id === payload.modelId
@@ -323,20 +303,21 @@ function App() {
         : model));
       if (payload.status === "error") addLog("error", "system", `本地模型下载失败：${payload.error ?? "未知错误"}`);
       if (payload.status === "done") addLog("success", "system", `本地模型 ${payload.modelId} 下载完成`);
-    }).then((unlisten) => { dispose = unlisten; });
-    return () => dispose?.();
+    }).then((unlisten) => { if (disposed) unlisten(); else dispose = unlisten; });
+    return () => { disposed = true; dispose?.(); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
     if (!isTauri()) return;
+    let disposed = false;
     let dispose: (() => void) | undefined;
     listen<KeyRuntimeEvent>("key-runtime-event", ({ payload }) => {
-      if (payload.batchId === batchId || running) setKeyRuntime(payload.keys);
-    }).then((unlisten) => { dispose = unlisten; });
-    return () => dispose?.();
+      if (payload.batchId === batch.current?.id) setKeyRuntime(payload.keys);
+    }).then((unlisten) => { if (disposed) unlisten(); else dispose = unlisten; });
+    return () => { disposed = true; dispose?.(); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [batchId]);
+  }, []);
 
   function updateRule(index: number, patch: Partial<RefusalRule>) {
     patchPreset({ refusalRules: preset.refusalRules.map((rule, i) => i === index ? { ...rule, ...patch } : rule) });
@@ -397,14 +378,27 @@ function App() {
     }
   }
 
+  function addImages(added: ImageJob[]) {
+    const known = new Set(jobs.map(job => job.imagePath.toLocaleLowerCase()));
+    const unique = added.filter(job => {
+      const path = job.imagePath.toLocaleLowerCase();
+      if (known.has(path)) return false;
+      known.add(path);
+      return true;
+    });
+    if (unique.length) {
+      setJobs(current => [...current, ...unique]);
+      filters.clearFilters();
+      if (isTauri()) void loadThumbnailsChunked(unique);
+    }
+    addLog("info", "system", "已加入 " + unique.length + " 张图片"
+      + (added.length > unique.length ? "，忽略 " + (added.length - unique.length) + " 个重复项" : ""));
+  }
+
   async function importImages(kind: "single" | "multiple" | "folder") {
     try {
       const added = kind === "folder" ? await backend.selectFolder(recursive) : await backend.selectImages(kind === "multiple");
-      const known = new Set(jobs.map((job) => job.imagePath.toLocaleLowerCase()));
-      const unique = added.filter((job) => !known.has(job.imagePath.toLocaleLowerCase()));
-      setJobs((current) => [...current, ...unique]);
-      addLog("info", "system", `已加入 ${unique.length} 张图片${added.length !== unique.length ? `，忽略 ${added.length - unique.length} 个重复项` : ""}`);
-      if (unique.length && isTauri()) void loadThumbnailsChunked(unique);
+      if (added.length) addImages(added);
     } catch (reason) {
       if (!String(reason).toLocaleLowerCase().includes("cancel")) addLog("error", "system", `导入失败：${String(reason)}`);
     }
@@ -418,12 +412,6 @@ function App() {
     } catch (reason) {
       addLog("error", "system", `忽略失败：${String(reason)}`);
     }
-  }
-
-  function toggleExtraChannel(id: string) {
-    const list = preset.connectionIds ?? [];
-    const next = list.includes(id) ? list.filter((item) => item !== id) : [...list, id];
-    patchPreset({ connectionIds: next });
   }
 
   async function saveCurrentPreset() {
@@ -470,13 +458,14 @@ function App() {
   }
 
   async function start(override?: ImageJob[], retryOverride?: { connectionId?: string; modelId?: string; localModelId?: string }) {
+    if (batch.current) return;
     const candidates =
         override ?? (mode === "caption" ? targetJobs : revisionCandidates(targetJobs, reviewAgain));
     if (candidates.length === 0) {
         addLog("info", mode, "没有待复核的图片（已复核的默认跳过，可勾选“重新复核已复核”）");
         return;
     }
-    const isLocal = retryOverride?.localModelId ? true : preset.source === "local";
+    const isLocal = retryOverride ? !!retryOverride.localModelId : mode === "caption" && preset.source === "local";
     if (isLocal) {
       if (!(retryOverride?.localModelId ?? preset.localModelId)) return addLog("error", mode, "请先选择本地打标模型");
     } else {
@@ -493,7 +482,9 @@ function App() {
     if (preset.advancedModel?.enabled && (!preset.advancedModel.connectionId.trim() || !preset.advancedModel.modelId.trim())) {
       return addLog("error", mode, "高级模型已启用，请选择 API 提供商连接和模型");
     }
-    if (!candidates.length) return addLog("warn", mode, mode === "revision" ? "没有可复核的现有标签" : "请先添加图片");
+    const session = { id: "", mode };
+    batch.current = session;
+    setStarting(true);
     try {
       let snapshot = {
         ...buildSnapshot(preset, connections),
@@ -509,7 +500,8 @@ function App() {
       } else {
         snapshot.localModelId = undefined;
       }
-      setJobs((current) => current.map((job) => candidates.some((c) => c.id === job.id) ? { ...job, status: "pending", error: undefined, refusal: undefined, keyLabel: undefined } : job));
+      const candidateIds = new Set(candidates.map(job => job.id));
+      setJobs((current) => current.map((job) => candidateIds.has(job.id) ? { ...job, status: "pending", error: undefined, refusal: undefined, keyLabel: undefined } : job));
       const id = await backend.startBatch({
         kind: mode,
         imagePaths: candidates.map((job) => job.imagePath),
@@ -517,12 +509,26 @@ function App() {
         selectionSnapshot: snapshot,
         overwrite: mode === "revision" || overwrite
       });
+      // A fully skipped batch may emit completed before the invoke resolves.
+      if (batch.current !== session) return;
+      session.id = id;
       setBatchId(id);
+      setStarting(false);
       setFrozen(snapshot);
       setKeyRuntime([]);
-      void backend.getTaskRuntime(id).then((state) => state && setKeyRuntime(state.keys)).catch(() => undefined);
+      void backend.getTaskRuntime(id).then((state) => state && batch.current === session && setKeyRuntime(state.keys)).catch(() => undefined);
       addLog("info", mode, `批次已开始，共 ${candidates.length} 张图片`);
-    } catch (reason) { addLog("error", mode, `启动失败：${String(reason)}`); }
+    } catch (reason) {
+      if (batch.current !== session) return;
+      batch.current = null;
+      setStarting(false);
+      const original = new Map(candidates.map(job => [job.id, job]));
+      setJobs(current => current.map(job => {
+        const before = original.get(job.id);
+        return before ? { ...job, status: before.status, error: before.error, refusal: before.refusal, keyLabel: before.keyLabel } : job;
+      }));
+      addLog("error", mode, "启动失败：" + String(reason));
+    }
   }
 
   function retryJobFromDrawer(job: ImageJob, target: { connectionId?: string; modelId?: string; localModelId?: string }) {
@@ -553,54 +559,60 @@ function App() {
   }
 
   const applyEditResults = useCallback((batch: CaptionEditBatch) => {
-    const byPath = new Map((batch.results ?? []).filter((item) => item.status === "applied").map((item) => [item.path, item]));
+    const applied = new Set((batch.results ?? []).filter(item => item.status === "applied").map(item => item.path));
+    const byPath = new Map(batch.previews.filter(p => applied.has(p.path)).map(p => [p.path, p.after]));
     if (byPath.size === 0 && !batch.previews.some((item) => item.changed)) {
       addLog("warn", "edit", "批量编辑：没有文件被修改");
       return;
     }
     setJobs((current) => current.map((job) => byPath.has(job.captionPath)
-      ? { ...job, caption: batch.previews.find((p) => p.path === job.captionPath)?.after ?? job.caption, updatedAt: new Date().toISOString() }
+      ? { ...job, caption: byPath.get(job.captionPath) ?? job.caption, updatedAt: new Date().toISOString() }
       : job));
     const conflicts = batch.results?.filter((item) => item.status === "conflict").length ?? 0;
     addLog("success", "edit", `批量编辑完成，应用 ${byPath.size} 个文件${conflicts ? `，${conflicts} 个冲突已跳过` : ""}`);
   }, []);
 
-  function metricValue(value: number | undefined, suffix = "") { return value == null ? "—" : `${value.toFixed(value >= 100 ? 0 : 1)}${suffix}`; }
-
   return (
     <div className="app-shell">
       <aside className="sidebar">
-        <div className="brand"><div className="brand-mark"><Tags size={21} /></div><div><b>Caption Studio</b><small>LoRA 数据集工作台</small></div></div>
-        <nav>
-          <button className={view === "sample" ? "active" : ""} disabled={running} title={running ? "请先停止当前打标任务" : undefined} onClick={() => setView("sample")}><Shuffle size={18} />抽选</button>
-          <button className={view === "tasks" ? "active" : ""} disabled={sampleRunning} onClick={() => setView("tasks")}><Layers3 size={18} />打标任务<span>{jobs.length}</span></button>
-          <button className={view === "connections" ? "active" : ""} disabled={sampleRunning} onClick={() => setView("connections")}><Settings2 size={18} />API 连接<span>{connections.length}</span></button>
-          <button className={view === "history" ? "active" : ""} disabled={sampleRunning} onClick={() => setView("history")}><History size={18} />版本历史</button>
-          <button className={view === "postprocess" ? "active" : ""} disabled={sampleRunning} onClick={() => setView("postprocess")}><ShieldCheck size={18} />模型后处理</button>
-          <button className={view === "anima" ? "active" : ""} disabled={sampleRunning} onClick={() => setView("anima")}><Calculator size={18} />Anima 参数</button>
-          <button className={view === "stats" ? "active" : ""} disabled={sampleRunning} onClick={() => setView("stats")}><BarChart3 size={18} />使用统计</button>
+        <img className="studio-icon" src={studioIcon} alt="LoRA Caption Studio" />
+        <nav aria-label="工作区">
+          {([
+            ["sample", "抽选", Shuffle], ["tasks", "打标任务", Layers3],
+            ["anima", "Anima 训练", Cpu], ["postprocess", "模型后处理", ShieldCheck],
+            ["history", "版本历史", History], ["stats", "使用统计", BarChart3], ["connections", "API 连接", Settings2],
+          ] as const).map(([key, label, Icon]) =>
+            <button key={key} aria-current={view === key ? "page" : undefined} aria-label={label} title={label}
+              disabled={key === "sample" ? running : sampleRunning}
+              onClick={() => key === "anima" ? openTraining() : setView(key)}>
+              <Icon size={20} />{label}
+              {((key === "anima" && training) || (key === "tasks" && running) || (key === "sample" && sampleRunning)) && <i aria-label="运行中" />}
+            </button>)}
         </nav>
-        <div className="sidebar-bottom">
-          <div className="theme-switcher"><button className={theme === "light" ? "active" : ""} onClick={() => setTheme("light")} aria-label="浅色主题"><Sun size={15} /></button><button className={theme === "system" ? "active" : ""} onClick={() => setTheme("system")} aria-label="跟随系统"><Activity size={15} /></button><button className={theme === "dark" ? "active" : ""} onClick={() => setTheme("dark")} aria-label="深色主题"><Moon size={15} /></button></div>
-          <div className="privacy-note"><CheckCircle2 size={15} /><span>凭据在本机加密</span></div>
+        <div className="theme-switcher">
+          {([["light", "浅色主题", Sun], ["system", "跟随系统", Monitor], ["dark", "深色主题", Moon]] as const).map(([key, label, Icon]) =>
+            <button key={key} aria-label={label} title={label} aria-pressed={theme === key} onClick={() => setTheme(key)}><Icon size={15} /></button>)}
         </div>
       </aside>
 
-      <main className="main-shell">
+      <main className="main-shell" ref={mainRef}>
         <header className="topbar">
-          <div><h1>{view === "tasks" ? "图像打标" : view === "sample" ? "图片抽选" : view === "connections" ? "API 连接" : view === "history" ? "版本历史" : view === "postprocess" ? "模型后处理" : view === "anima" ? "Anima 训练参数设计" : "使用统计"}</h1><p>{view === "tasks" ? "批量生成、修订并管理训练标签" : view === "sample" ? "随机抽取或交由视觉模型按要求逐图筛选" : view === "connections" ? "连接库与加密 Key 池，Base URL 自动补全" : view === "history" ? "所有覆盖操作均可恢复" : view === "postprocess" ? "彻底清除 LoRA 模型中的训练参数元数据" : view === "anima" ? "依据图片数量、LoRA 类型和指定 Batch Size 计算训练规模" : "按任务类型、批次、API、模型、预设与 Key 分组"}</p></div>
+          <h1>{{ tasks: "图像打标", sample: "图片抽选", connections: "API 连接", history: "版本历史", postprocess: "模型后处理", anima: "Anima LoRA 训练", stats: "使用统计" }[view]}</h1>
           {view === "tasks" && <div className="toolbar-actions">
+            <label className="check compact"><input type="checkbox" checked={recursive} onChange={e => setRecursive(e.target.checked)} />包含子文件夹</label>
             <button className="button ghost" onClick={() => void importImages("single")}><FilePlus2 size={16} />选择单张</button>
             <button className="button ghost" onClick={() => void importImages("multiple")}><ImagePlus size={16} />批量选择</button>
-            <button className="button ghost" onClick={() => void importImages("folder")}><FolderOpen size={16} />选择文件夹</button>
+            <button className="button primary" onClick={() => void importImages("folder")}><FolderOpen size={16} />选择文件夹</button>
           </div>}
         </header>
 
-        {loading ? <div className="center-state"><Sparkles className="pulse" /><h2>正在准备工作区</h2></div> : bootError ? <div className="center-state error-state"><CircleAlert /><h2>初始化失败</h2><p>{bootError}</p><button className="button primary" onClick={() => setBootAttempt((value) => value + 1)}><RefreshCcw size={16} />重试初始化</button></div> : view === "sample" ? <SampleView connections={connections} onManageConnections={() => setView("connections")} onAiRunningChange={setSampleRunning} onStart={(jobs) => { setJobs((current) => [...current, ...jobs.filter((j) => !current.some((c) => c.imagePath.toLocaleLowerCase() === j.imagePath.toLocaleLowerCase()))]); setView("tasks"); }} onLog={(level, scope, message) => addLog(level, scope, message)} /> : view === "tasks" ? <div className="task-page">
+        <Suspense fallback={<div className="center-state">加载中…</div>}>
+        {loading ? <div className="center-state"><Sparkles className="pulse" /><h2>正在准备工作区</h2></div> : bootError ? <div className="center-state error-state"><CircleAlert /><h2>初始化失败</h2><p>{bootError}</p><button className="button primary" onClick={() => setBootAttempt((value) => value + 1)}><RefreshCcw size={16} />重试初始化</button></div> : view === "sample" ? <SampleView connections={connections} onManageConnections={() => setView("connections")} onAiRunningChange={setSampleRunning} onStart={items => { addImages(items); setView("tasks"); }} onLog={(level, scope, message) => addLog(level, scope, message)} /> : view === "tasks" ? <div className="task-page">
           <section className="control-card">
+            <div className="settings-scroll">
             <div className="mode-row">
               <div className="segmented large"><button className={mode === "caption" ? "active" : ""} onClick={() => setMode("caption")}><WandSparkles size={16} />生成标签</button><button className={mode === "revision" ? "active" : ""} onClick={() => setMode("revision")}><RefreshCcw size={16} />模型复核</button></div>
-              <div className="preset-control"><span>预设</span><select value={preset.id} onChange={(e) => { const found = presetList.find((p) => p.id === e.target.value); if (found) mode === "caption" ? setTagPreset(found as TagPreset) : setRevisionPreset(found as RevisionPreset); }}>{presetList.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select><input className="preset-name" aria-label="预设名称" value={preset.name} onChange={(e) => patchPreset({ name: e.target.value })} /><button className="icon-button mini" onClick={newPreset} title="新建预设" aria-label="新建预设"><Plus size={15} /></button><button className="icon-button mini" onClick={duplicatePreset} title="复制为新预设" aria-label="复制预设"><Copy size={15} /></button><button className="icon-button mini" onClick={() => void saveCurrentPreset()} title="保存预设" aria-label="保存预设"><Save size={15} /></button><button className="icon-button mini danger" onClick={() => void deleteCurrentPreset()} title="删除预设" aria-label="删除预设"><Trash2 size={15} /></button><button className={`button small advanced-toggle ${advancedOpen ? "active" : ""}`} onClick={() => setAdvancedOpen((open) => !open)} aria-expanded={advancedOpen}><SlidersHorizontal size={14} />高级设置</button></div>
+              <div className="preset-control"><span>预设</span><select aria-label="打标预设" value={preset.id} onChange={(e) => { const found = presetList.find((p) => p.id === e.target.value); if (found) mode === "caption" ? setTagPreset(found as TagPreset) : setRevisionPreset(found as RevisionPreset); }}>{presetList.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select><input className="preset-name" aria-label="预设名称" value={preset.name} onChange={(e) => patchPreset({ name: e.target.value })} /><button className="icon-button mini" onClick={newPreset} title="新建预设" aria-label="新建预设"><Plus size={15} /></button><button className="icon-button mini" onClick={duplicatePreset} title="复制为新预设" aria-label="复制预设"><Copy size={15} /></button><button className="icon-button mini" onClick={() => void saveCurrentPreset()} title="保存预设" aria-label="保存预设"><Save size={15} /></button><button className="icon-button mini danger" onClick={() => void deleteCurrentPreset()} title="删除预设" aria-label="删除预设"><Trash2 size={15} /></button></div>
             </div>
             <div className="api-row">
               <div className="source-cell">
@@ -640,8 +652,9 @@ function App() {
                 )}
               </div>
               <label className="prompt-field"><span>{mode === "caption" ? "系统提示词" : "复核提示词"}</span><textarea value={preset.systemPrompt} onChange={(e) => patchPreset({ systemPrompt: e.target.value })} /></label>
-              <div className="run-controls">{mode === "revision" ? <label className="check compact"><input type="checkbox" checked={reviewAgain} onChange={(e) => setReviewAgain(e.target.checked)} />重新复核已复核</label> : <label className="check compact"><input type="checkbox" checked={overwrite} onChange={(e) => setOverwrite(e.target.checked)} />覆盖已有标签</label>}{running ? <button className="button stop" onClick={() => void stop()}><Square size={15} fill="currentColor" />停止</button> : <button className="button primary run" onClick={() => void start()}><Play size={16} fill="currentColor" />{mode === "caption" ? "开始打标" : "开始复核"}</button>}</div>
+
             </div>
+            <button className={`button small advanced-toggle ${advancedOpen ? "active" : ""}`} onClick={() => setAdvancedOpen((open) => !open)} aria-expanded={advancedOpen}><SlidersHorizontal size={14} />高级设置</button>
             {advancedOpen && <div className="advanced-settings">
               <div className="adv-row params">
                 <label>Temperature<input type="number" min={0} max={2} step={0.1} value={preset.temperature} onChange={(e) => patchPreset({ temperature: Number(e.target.value) })} /></label>
@@ -689,7 +702,6 @@ function App() {
                   <span className="advanced-provider">提供商：{connections.find((item) => item.id === preset.advancedModel?.connectionId)?.provider ?? "未选择"}</span>
                   <label>思考额度<select aria-label={`${mode === "caption" ? "打标" : "复核"}高级模型思考额度`} value={preset.advancedModel?.thinkingMode ?? "high"} onChange={(e) => patchAdvancedThinking(e.target.value as ThinkingMode)}><option value="default">跟随连接默认</option><option value="off">关闭/最小</option><option value="minimal">极低</option><option value="low">低</option><option value="medium">中</option><option value="high">高</option><option value="xhigh">极高</option><option value="custom">自定义 Token</option></select></label>
                   {(preset.advancedModel?.thinkingMode ?? "high") === "custom" && <label>思考 Token<input aria-label={`${mode === "caption" ? "打标" : "复核"}高级模型自定义思考 Token`} type="number" min={0} max={131072} value={preset.advancedModel?.thinkingBudget ?? 8192} onChange={(e) => patchAdvancedThinking("custom", Math.min(131072, Math.max(0, Math.floor(Number(e.target.value)))))} /></label>}
-                  <small>仅在候选标签少于原标签一半时调用；审核失败时保留原文。</small>
                 </div>}
               </div>
               {preset.source === "local" && (
@@ -705,7 +717,7 @@ function App() {
                 {rulesOpen ? (
                   <div className="rules-panel">
                     <div className="builtin-rules">
-                      <small>内置（始终生效，不可编辑）：</small>
+                      <small>内置规则</small>
                       {BUILTIN_RULE_INFO.map((rule) => (
                         <span className="rule-chip" key={rule.source} title={rule.source}>{rule.label}</span>
                       ))}
@@ -719,21 +731,20 @@ function App() {
                           <button className="icon-button mini danger" onClick={() => removeRule(index)} aria-label="删除拒绝规则"><Trash2 size={14} /></button>
                         </div>
                       ))}
-                      {preset.refusalRules.length === 0 && <span className="muted">暂无自定义规则；可补充特定模型或代理返回的固定文本</span>}
+                      {preset.refusalRules.length === 0 && <span className="muted">暂无自定义规则</span>}
                     </div>
                     <button className="text-button" onClick={addRule}><Plus size={14} />添加自定义规则</button>
                   </div>
                 ) : (
-                  <span className="rules-summary">内置中英文拒绝检测 · 已配置 {preset.refusalRules.length} 条自定义规则</span>
+                  <span className="rules-summary">{preset.refusalRules.length} 条自定义规则</span>
                 )}
                 <button className="button small" onClick={() => setRulesOpen((open) => !open)}>{rulesOpen ? "收起" : "编辑自定义规则"}</button>
               </div>
             </div>}
-          </section>
 
           {running && frozen && (
             <section className="frozen-banner">
-              <div className="frozen-title"><Clock3 size={15} /><b>任务进行中 — 以下快照已冻结</b></div>
+              <div className="frozen-title"><Clock3 size={15} /><b>当前批次</b></div>
               <div className="frozen-chips">
                 <span>连接：{frozen.connectionName || frozen.connectionId}{(frozen.connectionIds?.length ?? 0) > 1 ? `（${frozen.connectionIds!.length} 个渠道叠加）` : ""}</span>
                 <span>模型：{frozen.modelId}</span>
@@ -742,7 +753,6 @@ function App() {
                 <span>每 Key 并发：{frozen.perKeyConcurrency}</span>
                 <span>覆盖：{overwrite || mode === "revision" ? "允许" : "保留"}</span>
               </div>
-              <p>继续编辑配置只会影响下一批次，当前请求不受影响。</p>
             </section>
           )}
 
@@ -765,30 +775,26 @@ function App() {
             </section>
           )}
 
-          <section className="metric-grid task-metrics">
-            <MetricCard icon={<FileImage />} label="图片进度" value={`${stats.succeeded + stats.refused + stats.failed + stats.skipped}/${stats.total}`} sub={`${stats.succeeded} 成功 · ${stats.refused} 拒绝`} tone="blue" />
-            <MetricCard icon={<Zap />} label="Token 消耗" value={(stats.inputTokens + stats.outputTokens).toLocaleString()} sub={`${stats.inputTokens.toLocaleString()} 输入 · ${stats.outputTokens.toLocaleString()} 输出`} tone="neutral" />
-            <MetricCard icon={<Activity />} label="平均速度" value={metricValue(stats.averageTokensPerSecond, " t/s")} sub="按已报告输出 Token" tone="green" />
-            <MetricCard icon={<Clock3 />} label="平均首字延迟" value={metricValue(stats.averageTtftMs, " ms")} sub="首个可见文本片段" tone="orange" />
-          </section>
-
-          <TagFrequencyPanel jobs={jobs} />
-
-          <section className="workspace-card">
-            <header className="workspace-toolbar">
-              <div className="workspace-toolbar-primary">
-                <div className="filter-tabs"><button className={filter === "all" ? "active" : ""} onClick={() => setFilter("all")}>全部 {jobs.length}</button><button className={filter === "succeeded" ? "active" : ""} onClick={() => setFilter("succeeded")}>完成 {stats.succeeded}</button><button className={filter === "revised" ? "active" : ""} onClick={() => setFilter("revised")}>已修订 {stats.revised}</button><button className={filter === "refused" ? "active" : ""} onClick={() => setFilter("refused")}>拒绝 {stats.refused}</button><button className={filter === "failed" ? "active" : ""} onClick={() => setFilter("failed")}>错误 {stats.failed}</button></div>
-                <div className="list-controls"><input className="search-box" aria-label="搜索图片" placeholder="搜索文件名、路径或打标内容" value={query} onChange={(e) => setQuery(e.target.value)} /><select className="sort-select" aria-label="复核筛选" value={reviewFilter} onChange={(e) => setReviewFilter(e.target.value as typeof reviewFilter)}><option value="all">全部复核状态</option><option value="reviewed">仅已复核</option><option value="unreviewed">仅未复核</option></select><select className="sort-select" aria-label="排序方式" value={sortKey} onChange={(e) => setSortKey(e.target.value as typeof sortKey)}><option value="name">文件名</option><option value="revision">修订次数</option><option value="captionLength">标签长度</option></select><button className="icon-button mini" title={sortAsc ? "升序" : "降序"} aria-label={sortAsc ? "升序" : "降序"} onClick={() => setSortAsc((v) => !v)}>{sortAsc ? <ArrowUp size={14} /> : <ArrowDown size={14} />}</button></div>
-              </div>
-              <div className="workspace-actions"><label className="check compact"><input type="checkbox" checked={recursive} onChange={(e) => setRecursive(e.target.checked)} />包含子文件夹</label><span className="action-divider" /><button className="button ghost small" disabled={running || !selectedJobs.length} onClick={() => void start(selectedJobs)}><RotateCcw size={15} />重试选中</button><button className="button ghost small" disabled={running || !visibleJobs.length} onClick={() => void start(visibleJobs)}><RotateCcw size={15} />重试筛选</button><button className="button ghost small" disabled={running || !jobs.some((job) => job.status === "failed" || job.status === "refused")} onClick={() => void start(jobs.filter((job) => job.status === "failed" || job.status === "refused"))}><RotateCcw size={15} />重试异常</button><button className="button secondary small" disabled={!targetJobs.length} onClick={() => setEditOpen(true)}><Edit3 size={15} />批量编辑</button><button className="icon-button mini" disabled={!jobs.length || running} onClick={() => setJobs([])} title="清空列表" aria-label="清空列表"><Trash2 size={16} /></button></div>
-            </header>
-            <div className="selection-bar"><label className="check"><input type="checkbox" checked={visibleJobs.length > 0 && visibleJobs.every((job) => job.selected)} onChange={(e) => { const visibleIds = new Set(visibleJobs.map((job) => job.id)); setJobs((current) => current.map((job) => visibleIds.has(job.id) ? { ...job, selected: e.target.checked } : job)); }} />选择全部（当前筛选 {visibleJobs.length} 张）</label><span>{selectedJobs.length ? `已选 ${selectedJobs.length} 项，操作将仅作用于所选项` : "未选择条目，操作将作用于全部图片"}</span></div>
-            <div className="job-list">
-              {visibleJobs.length === 0 ? <div className="empty-state"><div className="empty-icon"><ImagePlus size={28} /></div><h2>{jobs.length ? "当前筛选条件下没有图片" : "添加图片开始打标"}</h2><p>支持单张、批量选择，或快速导入整个文件夹</p>{!jobs.length && <button className="button primary" onClick={() => void importImages("folder")}><FolderOpen size={16} />选择图片文件夹</button>}</div> : <Virtuoso data={visibleJobs} itemContent={(_, job) => <JobRow job={job} onSelect={(selected) => setJobs((current) => current.map((item) => item.id === job.id ? { ...item, selected } : item))} onPreview={() => setPreviewJob(job)} onOpen={() => setDetailId(job.id)} onIgnoreError={ignoreJobError} />} />}
             </div>
+              <div className="run-controls">{mode === "revision" ? <label className="check compact"><input type="checkbox" checked={reviewAgain} onChange={(e) => setReviewAgain(e.target.checked)} />重新复核已复核</label> : <label className="check compact"><input type="checkbox" checked={overwrite} onChange={(e) => setOverwrite(e.target.checked)} />覆盖已有标签</label>}{running ? <button className="button stop" disabled={starting} onClick={() => void stop()}><Square size={15} fill="currentColor" />停止</button> : <button className="button primary run" disabled={!jobs.length} onClick={() => void start()}><Play size={16} fill="currentColor" />{mode === "caption" ? "开始打标" : "开始复核"}</button>}</div>
           </section>
-          <LogPanel logs={logs} onClear={() => setLogs([])} />
-        </div> : view === "connections" ? <ConnectionsView connections={connections} onSave={saveConnection} onDelete={deleteConnection} onLog={addLog} /> : view === "history" ? <HistoryView onOpen={(id) => setDetailId(id)} onLog={addLog} /> : view === "postprocess" ? <PostprocessView /> : view === "anima" ? <AnimaTrainingDesigner currentDatasetCount={jobs.length} /> : <StatsView connections={connections} presets={tagPresets} />}
+          <TaskWorkspace jobs={jobs} selected={selectedJobs} filters={filters} running={running} training={training}
+            logs={logs} onClearLogs={() => setLogs([])} onImport={() => void importImages("folder")}
+            onClear={() => setJobs([])} onEdit={() => setEditOpen(true)} onTrain={() => openTraining(true)}
+            onRetry={items => void start(items)} onOpen={setDetailId} onPreview={setPreviewJob} onIgnoreError={ignoreJobError}
+            onSelect={(items, selected) => {
+              const ids = new Set(items.map(j => j.id));
+              setJobs(current => current.map(job => ids.has(job.id) ? { ...job, selected } : job));
+            }} />
+        </div> : view === "connections" ? <ConnectionsView connections={connections} onSave={saveConnection} onDelete={deleteConnection} onLog={addLog} /> : view === "history" ? <HistoryView onRestored={captions =>
+          setJobs(current => current.map(job => Object.prototype.hasOwnProperty.call(captions, job.captionPath)
+            ? { ...job, caption: captions[job.captionPath] } : job))}
+          onLog={addLog} /> : view === "postprocess" ? <PostprocessView checkpoint={checkpoint} /> : view === "anima" ? null : <StatsView connections={connections} presets={tagPresets} />}
+        {trainingPage > 0 && <div hidden={view !== "anima"}>
+          <AnimaTrainingDesigner key={trainingPage} jobs={jobs} captioning={running} onRunningChange={setTraining}
+            onPreview={setPreviewJob} onPostprocess={path => { setCheckpoint(path); setView("postprocess"); }} />
+        </div>}
+        </Suspense>
       </main>
 
       <BatchEditDialog
@@ -810,26 +816,6 @@ function MetricCard({ icon, label, value, sub, tone }: { icon: React.ReactNode; 
   return <article className={`metric-card ${tone}`}><div className="metric-icon">{icon}</div><div><span>{label}</span><b>{value}</b><small>{sub}</small></div></article>;
 }
 
-function JobRow({ job, onSelect, onPreview, onOpen, onIgnoreError }: { job: ImageJob; onSelect: (selected: boolean) => void; onPreview: () => void; onOpen: () => void; onIgnoreError: (job: ImageJob) => void }) {
-  return <article className={`job-row ${job.selected ? "selected" : ""}`}><label className="row-check"><input type="checkbox" checked={job.selected} onChange={(e) => onSelect(e.target.checked)} aria-label={`选择 ${job.fileName}`} /></label><button className="thumb-button" onClick={onPreview} aria-label={`查看大图 ${job.fileName}`} title="点击查看大图">{job.thumbnail ? <img src={job.thumbnail} alt="" /> : <div className="thumb-placeholder"><FileImage size={20} /></div>}</button><button className="job-main" onClick={onOpen}><span className="job-title"><b>{job.fileName}</b>{job.reviewed ? <em className="reviewed-pill">{job.errorIgnored ? "已忽略" : "已复核"}</em> : null}{(job.revisionCount ?? 0) > 0 ? <em className="rev-count-pill">修订×{job.revisionCount}</em> : null}{job.status === "failed" && (job.error?.includes("大幅减少") || job.error?.includes("提示词被服务端拒绝")) ? <button className="button mini" onClick={(e) => { e.stopPropagation(); onIgnoreError(job); }}>{job.errorIgnored ? "已忽略" : "忽略错误"}</button> : null}<em className={`status-pill ${job.status}`}>{statusLabel[job.status]}</em></span><span className="caption-preview">{job.error && job.errorKind ? <em className={`error-kind ${job.errorKind}`}>{ERROR_KIND_LABELS[job.errorKind] ?? job.errorKind}</em> : null}{job.caption || job.error || (job.status === "pending" ? "等待处理…" : "尚未生成标签")}</span><small>{job.imagePath}</small></button><div className="job-metrics"><span>{job.metrics?.outputTokens == null ? "—" : `${job.metrics.outputTokens} tokens`}</span><span>{job.metrics?.tokensPerSecond == null ? "—" : `${job.metrics.tokensPerSecond.toFixed(1)} t/s`}</span></div><button className="icon-button" onClick={onOpen} aria-label="查看详情"><ChevronRight size={17} /></button></article>;
-}
-
-const ERROR_KIND_LABELS: Record<string, string> = {
-  rate_limit: "限流",
-  auth: "认证失败",
-  quota: "额度用尽",
-  transient: "网络错误",
-  prompt_rejected: "提示词被拒",
-  truncated: "响应截断",
-  length_reduced: "长度骤减",
-  empty_reply: "空响应",
-  write_error: "写入失败",
-  no_key: "无可用 Key",
-  download_failed: "模型下载失败",
-  fatal: "请求失败",
-  cancelled: "已取消",
-};
-
 const SOURCE_LABELS: Record<string, string> = {
   manual: "手动编辑",
   batch_edit: "批量编辑",
@@ -837,7 +823,7 @@ const SOURCE_LABELS: Record<string, string> = {
   undo: "撤销恢复",
 };
 
-export function HistoryView({ onOpen, onLog }: { onOpen: (id: string) => void; onLog: (level: LogEntry["level"], scope: LogEntry["scope"], message: string) => void }) {
+export function HistoryView({ onRestored, onLog }: { onRestored: (captions: Record<string, string>) => void; onLog: (level: LogEntry["level"], scope: LogEntry["scope"], message: string) => void }) {
   const [versions, setVersions] = useState<CaptionVersion[]>([]);
   const [editBatches, setEditBatches] = useState<EditBatchRecord[]>([]);
   const [busy, setBusy] = useState(false);
@@ -856,6 +842,7 @@ export function HistoryView({ onOpen, onLog }: { onOpen: (id: string) => void; o
     setBusy(true);
     try {
       await backend.restoreVersion(version.id);
+      onRestored({ [version.captionPath]: version.oldContent });
       onLog("success", "edit", `已恢复版本：${version.captionPath}`);
       reload();
     } catch (reason) {
@@ -871,16 +858,19 @@ export function HistoryView({ onOpen, onLog }: { onOpen: (id: string) => void; o
     setBusy(true);
     let ok = 0;
     let failed = 0;
+    const restored: Record<string, string> = {};
     try {
       for (const version of targets) {
         try {
           await backend.restoreVersion(version.id);
+          restored[version.captionPath] = version.oldContent;
           ok += 1;
         } catch (reason) {
           failed += 1;
           onLog("error", "edit", `恢复失败：${version.captionPath}：${String(reason)}`);
         }
       }
+      onRestored(restored);
       if (ok > 0) onLog("success", "edit", `已批量恢复 ${ok} 个版本${failed ? `，失败 ${failed} 个` : ""}`);
       setSelectedIds(new Set());
       reload();
@@ -895,6 +885,7 @@ export function HistoryView({ onOpen, onLog }: { onOpen: (id: string) => void; o
     try {
       const result = await backend.undoBatch(batchId);
       setUndoResult(result);
+      if (result.restoredCaptions) onRestored(result.restoredCaptions);
       onLog("success", "edit", `批次撤销完成：恢复 ${result.restored.length} 个，冲突 ${result.conflicts.length} 个`);
       reload();
     } catch (reason) {
@@ -905,7 +896,7 @@ export function HistoryView({ onOpen, onLog }: { onOpen: (id: string) => void; o
   }
 
   if (!isTauri()) {
-    return <section className="page-card"><div className="page-card-header"><History /><div><h2>最近修改</h2><p>演示模式下无历史数据</p></div></div></section>;
+    return <section className="page-card"><div className="page-card-header"><History /><div><h2>最近修改</h2><p>暂无历史记录</p></div></div></section>;
   }
 
   const batchIds = Array.from(new Set(versions.map((v) => v.batchId).filter(Boolean) as string[]))
@@ -914,7 +905,7 @@ export function HistoryView({ onOpen, onLog }: { onOpen: (id: string) => void; o
   return (
     <div className="stats-page">
       <section className="page-card">
-        <div className="page-card-header"><History /><div><h2>全局版本历史</h2><p>从数据库加载，不依赖当前图片列表；可恢复单文件任意版本或撤销整批</p></div><button className="button ghost small" onClick={reload}><RefreshCcw size={14} />刷新</button></div>
+        <div className="page-card-header"><History /><div><h2>全局版本历史</h2></div><button className="button ghost small" onClick={reload}><RefreshCcw size={14} />刷新</button></div>
         {editBatches.length > 0 && <div className="batch-list">{editBatches.map((batch) => (
           <article key={batch.id} className="batch-record">
             <div><b>批量编辑批次</b><small>{new Date(batch.createdAt).toLocaleString()} · 影响 {batch.affected} · 跳过 {batch.skipped} · 错误 {batch.errors} · {batch.applied ? "已应用" : "未应用"}</small></div>
@@ -944,7 +935,7 @@ export function HistoryView({ onOpen, onLog }: { onOpen: (id: string) => void; o
       </section>
       {batchIds.length > 0 && (
         <section className="page-card">
-          <div className="page-card-header"><Layers3 /><div><h2>按批次撤销</h2><p>任务批次产生的版本按批次组织，可整批撤销</p></div></div>
+          <div className="page-card-header"><Layers3 /><div><h2>按批次撤销</h2></div></div>
           <div className="batch-list">{batchIds.map((id) => (
             <article key={id} className="batch-record">
               <div><b>批次 {id.slice(0, 8)}…</b><small>{versions.filter((v) => v.batchId === id).length} 条版本记录</small></div>
@@ -982,7 +973,7 @@ export function StatsView({ connections, presets }: { connections: ApiConnection
   return (
     <div className="stats-page">
       <section className="page-card stats-summary">
-        <div className="page-card-header"><BarChart3 /><div><h2>历史汇总</h2><p>当前设备上所有已完成 API 请求</p></div></div>
+        <div className="page-card-header"><BarChart3 /><div><h2>历史汇总</h2></div></div>
         <section className="metric-grid">
           <MetricCard icon={<CheckCircle2 />} label="历史成功" value={String(breakdown?.summary.succeeded ?? "—")} sub={`共 ${breakdown?.summary.total ?? "—"} 个请求`} tone="green" />
           <MetricCard icon={<CircleAlert />} label="拒绝与失败" value={String((breakdown?.summary.refused ?? 0) + (breakdown?.summary.failed ?? 0))} sub={`${breakdown?.summary.refused ?? 0} 拒绝 · ${breakdown?.summary.failed ?? 0} 失败`} tone="orange" />
@@ -991,7 +982,7 @@ export function StatsView({ connections, presets }: { connections: ApiConnection
         </section>
       </section>
       <section className="page-card">
-        <div className="page-card-header"><Activity /><div><h2>分组统计</h2><p>按任务类型、批次、API、模型、预设与 Key 汇总指标</p></div><div className="stats-filters">
+        <div className="page-card-header"><Activity /><div><h2>分组统计</h2></div><div className="stats-filters">
           <select aria-label="分组维度" value={groupBy} onChange={(e) => setGroupBy(e.target.value as StatsGroupBy)}>{Object.entries(GROUP_LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select>
           <select aria-label="连接筛选" value={connectionFilter} onChange={(e) => setConnectionFilter(e.target.value)}><option value="">全部连接</option>{connections.map((connection) => <option key={connection.id} value={connection.id}>{connection.name}</option>)}</select>
         </div></div>
@@ -1012,7 +1003,7 @@ export function StatsView({ connections, presets }: { connections: ApiConnection
         )}
       </section>
       <section className="page-card">
-        <div className="page-card-header"><Settings2 /><div><h2>API 连接概览</h2><p>Key 池与服务地址</p></div></div>
+        <div className="page-card-header"><Settings2 /><div><h2>API 连接概览</h2></div></div>
         <div className="connection-stats">{connections.map((connection) => <article key={connection.id}><span className={`provider-dot ${connection.provider}`} /><div><b>{connection.name}</b><small>{connection.baseUrl}</small></div><em>{connection.keyRefs.length} Keys</em><span>{connection.timeoutSeconds}s 超时</span></article>)}</div>
       </section>
     </div>
